@@ -1,0 +1,15 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../src/Protocol.php';
+require __DIR__ . '/../src/Symbols.php';
+require __DIR__ . '/../src/Server.php';
+
+$options = getopt('', ['project::', 'symbols::']);
+$project = is_string($options['project'] ?? null) ? $options['project'] : null;
+$symbols = is_string($options['symbols'] ?? null) ? $options['symbols'] : null;
+
+$server = new LaravelLsp\Server($project, $symbols);
+$server->run(STDIN, STDOUT);

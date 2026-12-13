@@ -1,0 +1,1539 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LaravelLsp;
+
+final class Server
+{
+    private const MAX_ITEMS = 200;
+    private const COLUMN_METHODS = [
+        'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
+        'value', 'firstWhere', 'whereNull', 'whereNotNull', 'groupBy', 'having',
+        'whereDate', 'whereBetween', 'find', 'findOrFail', 'whereColumn',
+    ];
+    private const MANY_RELATIONS = ['HasMany', 'BelongsToMany', 'MorphMany', 'MorphToMany', 'HasManyThrough'];
+    private const VALIDATION_RULES = [
+        'required' => 'The field is required.',
+        'nullable' => 'The field may be null.',
+        'string' => 'Must be a string.',
+        'integer' => 'Must be an integer.',
+        'numeric' => 'Must be numeric.',
+        'boolean' => 'Must be true, false, 1 or 0.',
+        'array' => 'Must be an array.',
+        'email' => 'Must be a valid email address.',
+        'url' => 'Must be a valid URL.',
+        'ip' => 'Must be a valid IP address.',
+        'uuid' => 'Must be a valid UUID.',
+        'date' => 'Must be a valid date.',
+        'date_format' => 'Must match the given format.',
+        'min' => 'Minimum value or length.',
+        'max' => 'Maximum value or length.',
+        'between' => 'Value or length between two numbers.',
+        'size' => 'Exact value or length.',
+        'in' => 'Must be one of the listed values.',
+        'not_in' => 'Must not be one of the listed values.',
+        'unique' => 'Must be unique in a table column.',
+        'exists' => 'Must exist in a table column.',
+        'confirmed' => 'Must match the confirmation field.',
+        'password' => 'Must match the authenticated password.',
+        'image' => 'Must be an image file.',
+        'mimes' => 'Must have one of the given extensions.',
+        'file' => 'Must be an uploaded file.',
+        'json' => 'Must be a valid JSON string.',
+        'accepted' => 'Must be accepted (yes, on, 1).',
+        'alpha_dash' => 'Letters, numbers, dashes and underscores only.',
+        'digits' => 'Must be exactly N digits.',
+        'distinct' => 'Array values must be unique.',
+        'filled' => 'Must not be empty when present.',
+        'sometimes' => 'Only validate when present.',
+        'starts_with' => 'Must start with one of the values.',
+        'ends_with' => 'Must end with one of the values.',
+        'timezone' => 'Must be a valid timezone.',
+        'decimal' => 'Must have N decimal places.',
+        'gt' => 'Must be greater than the given field.',
+        'gte' => 'Must be greater than or equal.',
+        'lt' => 'Must be less than the given field.',
+        'lte' => 'Must be less than or equal.',
+        'prohibited' => 'Must be absent or empty.',
+    ];
+
+    private ?Symbols $symbols = null;
+    private ?string $project;
+    private ?string $symbolsFile;
+    /** @var array<string, string> uri => text */
+    private array $documents = [];
+    private bool $shutdown = false;
+    /** @var resource|null */
+    private $clientOut = null;
+    /** @var resource|null */
+    private $phpactorProcess = null;
+    /** @var resource|null */
+    private $phpactorIn = null;
+    /** @var resource|null */
+    private $phpactorOut = null;
+    private int $phpactorNextId = 900000;
+    private bool $phpactorReady = false;
+
+    public function __construct(?string $project = null, ?string $symbolsFile = null)
+    {
+        $this->project = $project ? rtrim(realpath($project) ?: $project, '/') : null;
+        $this->symbolsFile = $symbolsFile;
+        if ($symbolsFile !== null) {
+            $this->symbols = new Symbols($symbolsFile);
+        }
+    }
+
+    /**
+     * @param resource $in
+     * @param resource $out
+     */
+    public function run($in, $out): void
+    {
+        $this->clientOut = $out;
+        while (($message = Protocol::read($in)) !== null) {
+            $this->handle($message, $out);
+            if ($this->shutdown && ($message['method'] ?? '') === 'exit') {
+                return;
+            }
+        }
+    }
+
+    /**
+     * @param resource $out
+     */
+    private function handle(array $message, $out): void
+    {
+        $method = $message['method'] ?? null;
+        $id = $message['id'] ?? null;
+        $params = is_array($message['params'] ?? null) ? $message['params'] : [];
+
+        if ($method === null) {
+            return;
+        }
+
+        switch ($method) {
+            case 'initialize':
+                $this->initialize($params);
+                $this->startProxy($params);
+                $this->respond($out, $id, [
+                    'capabilities' => [
+                        'textDocumentSync' => 1,
+                        'completionProvider' => [
+                            'triggerCharacters' => [':', '>', '\\', '$', "'"],
+                            'resolveProvider' => false,
+                        ],
+                        'hoverProvider' => true,
+                        'definitionProvider' => true,
+                        'codeActionProvider' => true,
+                        'inlayHintProvider' => true,
+                    ],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.0'],
+                ]);
+
+                return;
+            case 'initialized':
+                return;
+            case 'shutdown':
+                $this->shutdown = true;
+                $this->stopProxy();
+                $this->respond($out, $id, null);
+
+                return;
+            case 'exit':
+                return;
+            case 'textDocument/didOpen':
+                $doc = $params['textDocument'] ?? [];
+                if (isset($doc['uri'], $doc['text'])) {
+                    $this->documents[$doc['uri']] = (string) $doc['text'];
+                    $this->publishDiagnostics($out, $doc['uri']);
+                }
+                $this->forwardLifecycle('textDocument/didOpen', $params);
+
+                return;
+            case 'textDocument/didChange':
+                $uri = $params['textDocument']['uri'] ?? null;
+                $changes = $params['contentChanges'] ?? [];
+                if ($uri !== null && is_array($changes) && isset($changes[0]['text'])) {
+                    $this->documents[$uri] = (string) $changes[0]['text'];
+                    $this->publishDiagnostics($out, $uri);
+                }
+                $this->forwardLifecycle('textDocument/didChange', $params);
+
+                return;
+            case 'textDocument/didSave':
+                $uri = (string) ($params['textDocument']['uri'] ?? '');
+                if ($this->project !== null && $this->isIndexedPath($uri)) {
+                    $this->symbols = new Symbols($this->ensureSymbols($this->project, true));
+                }
+                $this->publishDiagnostics($out, $uri);
+                $this->forwardLifecycle('textDocument/didSave', $params);
+
+                return;
+            case 'textDocument/didClose':
+                $uri = (string) ($params['textDocument']['uri'] ?? '');
+                unset($this->documents[$uri]);
+                Protocol::write($out, [
+                    'jsonrpc' => '2.0',
+                    'method' => 'textDocument/publishDiagnostics',
+                    'params' => ['uri' => $uri, 'diagnostics' => []],
+                ]);
+                $this->forwardLifecycle('textDocument/didClose', $params);
+
+                return;
+            case 'textDocument/completion':
+                $this->respond($out, $id, $this->completion($params));
+
+                return;
+            case 'textDocument/hover':
+                $this->respond($out, $id, $this->hover($params));
+
+                return;
+            case 'textDocument/definition':
+                $this->respond($out, $id, $this->definition($params));
+
+                return;
+            case 'textDocument/codeAction':
+                $this->respond($out, $id, $this->codeActions($params));
+
+                return;
+            case 'textDocument/inlayHint':
+                $this->respond($out, $id, $this->inlayHints($params));
+
+                return;
+            default:
+                if ($id !== null) {
+                    $this->respond($out, $id, null);
+                }
+        }
+    }
+
+    private function initialize(array $params): void
+    {
+        if ($this->symbols !== null) {
+            return;
+        }
+        $root = $params['rootUri'] ?? $params['workspaceFolders'][0]['uri'] ?? null;
+        if (is_string($root) && str_starts_with($root, 'file://')) {
+            $this->project = rtrim(rawurldecode((string) parse_url($root, PHP_URL_PATH)), '/');
+        }
+        if ($this->project !== null) {
+            $this->symbols = new Symbols($this->ensureSymbols($this->project));
+        }
+    }
+
+    /** Introspects the project into a cache file and returns its path. */
+    private function ensureSymbols(string $project, bool $force = false): string
+    {
+        $cacheHome = getenv('XDG_CACHE_HOME') ?: (getenv('HOME') . '/.cache');
+        $cacheDir = rtrim((string) $cacheHome, '/') . '/laravel-lsp';
+        if (!is_dir($cacheDir)) {
+            mkdir($cacheDir, 0777, true);
+        }
+        $cache = $cacheDir . '/' . md5($project) . '.json';
+
+        $introspector = dirname(__DIR__) . '/bin/introspect.php';
+        $source = (string) file_get_contents($introspector);
+        $runner = $cacheDir . '/introspect-' . md5($source) . '.php';
+        if (!is_file($runner)) {
+            file_put_contents($runner, $source);
+        }
+
+        $newest = filemtime($project . '/composer.lock') ?: 0;
+        $newest = max($newest, (int) filemtime($runner));
+        foreach (['app/Models', 'routes', 'config', 'resources/views'] as $dir) {
+            $path = $project . '/' . $dir;
+            if (!is_dir($path)) {
+                continue;
+            }
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS)
+            );
+            foreach ($iterator as $file) {
+                if ($file->isFile()) {
+                    $newest = max($newest, (int) $file->getMTime());
+                }
+            }
+        }
+
+        if (!$force && is_file($cache) && filemtime($cache) >= $newest) {
+            return $cache;
+        }
+
+        $command = escapeshellarg(PHP_BINARY) . ' '
+            . escapeshellarg($runner) . ' '
+            . escapeshellarg($project) . ' > '
+            . escapeshellarg($cache) . ' 2>/dev/null';
+        exec($command, $output, $code);
+        if ($code !== 0 || !is_file($cache)) {
+            fwrite(STDERR, "laravel-lsp: introspection failed for {$project}\n");
+        }
+
+        return $cache;
+    }
+
+    private function isIndexedPath(string $uri): bool
+    {
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+
+        return str_contains($path, '/app/Models/')
+            || str_contains($path, '/routes/')
+            || str_contains($path, '/config/')
+            || str_contains($path, '/resources/views/')
+            || str_ends_with($path, '/composer.lock');
+    }
+
+    /* ----------------------------------------------------------------- proxy */
+
+    /**
+     * Runs phpactor underneath this server and forwards the session to it,
+     * so Zed only needs one PHP language server.
+     */
+    private function startProxy(array $initializeParams): void
+    {
+        if (getenv('LARAVEL_LSP_PROXY') === '0') {
+            return;
+        }
+        $path = getenv('LARAVEL_LSP_PHPACTOR') ?: null;
+        if ($path === null || $path === '') {
+            $candidates = glob((getenv('HOME') ?: '') . '/.local/share/zed/extensions/work/php/phpactor-*/phpactor.phar') ?: [];
+            $path = $candidates[0] ?? null;
+        }
+        if ($path === null || !is_file($path)) {
+            return;
+        }
+
+        $process = proc_open([PHP_BINARY, $path, 'language-server'], [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['file', '/dev/null', 'w'],
+        ], $pipes);
+        if (!is_resource($process)) {
+            return;
+        }
+        $this->phpactorProcess = $process;
+        $this->phpactorIn = $pipes[0];
+        $this->phpactorOut = $pipes[1];
+
+        $params = $initializeParams;
+        if (($params['capabilities'] ?? null) === []) {
+            $params['capabilities'] = new \stdClass();
+        }
+        $id = $this->phpactorNextId++;
+        $this->sendToPhpactor(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'initialize', 'params' => $params]);
+        $this->readPhpactorUntil($id, 15.0);
+        $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => 'initialized', 'params' => new \stdClass()]);
+        $this->phpactorReady = true;
+    }
+
+    private function stopProxy(): void
+    {
+        if (!$this->phpactorReady) {
+            return;
+        }
+        $id = $this->phpactorNextId++;
+        $this->sendToPhpactor(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'shutdown']);
+        $this->readPhpactorUntil($id, 3.0);
+        $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => 'exit']);
+        $this->phpactorReady = false;
+        if (is_resource($this->phpactorProcess)) {
+            proc_terminate($this->phpactorProcess);
+        }
+    }
+
+    private function forwardLifecycle(string $method, array $params): void
+    {
+        if (!$this->phpactorReady) {
+            return;
+        }
+        $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => $method, 'params' => $params]);
+        if ($method === 'textDocument/didOpen' || $method === 'textDocument/didSave') {
+            $deadline = microtime(true) + 0.3;
+            while (microtime(true) < $deadline) {
+                $message = $this->readFromPhpactor(0.05);
+                if ($message === null) {
+                    continue;
+                }
+                $this->handlePhpactorMessage($message);
+            }
+        }
+    }
+
+    private function sendToPhpactor(array $message): void
+    {
+        if (is_resource($this->phpactorIn)) {
+            Protocol::write($this->phpactorIn, $message);
+        }
+    }
+
+    private function readFromPhpactor(float $timeout): ?array
+    {
+        if (!is_resource($this->phpactorOut)) {
+            return null;
+        }
+        $read = [$this->phpactorOut];
+        $write = $except = null;
+        $seconds = (int) $timeout;
+        $micros = (int) (($timeout - $seconds) * 1_000_000);
+        if (@stream_select($read, $write, $except, $seconds, $micros) < 1) {
+            return null;
+        }
+
+        return Protocol::read($this->phpactorOut);
+    }
+
+    private function readPhpactorUntil(int $id, float $timeout): ?array
+    {
+        $deadline = microtime(true) + $timeout;
+        while (microtime(true) < $deadline) {
+            $message = $this->readFromPhpactor(max(0.05, $deadline - microtime(true)));
+            if ($message === null) {
+                continue;
+            }
+            if ($this->handlePhpactorMessage($message) === $id) {
+                return $message;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Answers phpactor's own requests and relays its notifications.
+     *
+     * @return int|null the response id, when the message is a response
+     */
+    private function handlePhpactorMessage(array $message): ?int
+    {
+        $method = $message['method'] ?? null;
+        $id = $message['id'] ?? null;
+
+        if ($method !== null && $id !== null) {
+            $this->sendToPhpactor([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'result' => $method === 'workspace/configuration' ? [] : null,
+            ]);
+
+            return null;
+        }
+        if ($method === 'textDocument/publishDiagnostics') {
+            if (is_resource($this->clientOut)) {
+                Protocol::write($this->clientOut, $message);
+            }
+
+            return null;
+        }
+        if ($method !== null) {
+            return null;
+        }
+
+        return is_int($id) ? $id : null;
+    }
+
+    private function mergeCompletions(array $own, array $foreign): array
+    {
+        $seen = [];
+        foreach ($own as $item) {
+            $seen[strtolower((string) ($item['label'] ?? ''))] = true;
+        }
+        $merged = $own;
+        foreach ($foreign as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $key = strtolower((string) ($item['label'] ?? ''));
+            if ($key === '' || isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+            $merged[] = $item;
+            if (count($merged) >= 400) {
+                break;
+            }
+        }
+
+        return $merged;
+    }
+
+    /* ------------------------------------------------------------- completion */
+
+    private function completion(array $params): array
+    {
+        $own = $this->completionOwn($params);
+        if (!$this->phpactorReady) {
+            return $own;
+        }
+        // Inside quoted strings our list is authoritative; phpactor only adds noise.
+        if ($own !== [] && isset($own[0]['textEdit'])) {
+            return $own;
+        }
+        $id = $this->phpactorNextId++;
+        $this->sendToPhpactor(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'textDocument/completion', 'params' => $params]);
+        $response = $this->readPhpactorUntil($id, 5.0);
+        $foreign = $response['result'] ?? [];
+        if (is_array($foreign) && isset($foreign['items'])) {
+            $foreign = $foreign['items'];
+        }
+        if (!is_array($foreign)) {
+            return $own;
+        }
+
+        return $this->mergeCompletions($own, $foreign);
+    }
+
+    private function completionOwn(array $params): array
+    {
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $line = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $before = $this->textBefore($uri, $line, $character);
+        if ($before === null || $this->symbols === null) {
+            return [];
+        }
+        $text = $this->documents[$uri] ?? '';
+
+        if (preg_match('/\bconfig\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->configItems($match[1], $line, $character);
+        }
+        if (preg_match('/\bview\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->viewItems($match[1], $line, $character);
+        }
+        if (preg_match('/\broute\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->routeItems($match[1], $line, $character);
+        }
+        if (preg_match('/\broute\(\s*\'([^\']+)\'\s*,\s*\[\s*$/', $before, $match)) {
+            return $this->routeParameterItems($match[1]);
+        }
+        if (preg_match('/\benv\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->envItems($match[1], $line, $character);
+        }
+
+        if (preg_match('/\$request->(input|get|post|has|filled|string|integer|boolean|date|array)\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->requestFieldItems($uri, $text, $line, $character, $match[2]);
+        }
+
+        if ($this->isValidationContext($text, $line) && preg_match('/\'([a-z_]*(?:\|[a-z_]*)*)$/', $before, $match)) {
+            return $this->ruleItems($match[1], $line, $character);
+        }
+
+        if (preg_match('/\[?\s*([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::class\s*,\s*[\'"]([A-Za-z0-9_]*)$/', $before, $match)) {
+            return $this->controllerMethodItems($match[1], $match[2]);
+        }
+        if (preg_match('/[\'"]([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)@([A-Za-z0-9_]*)$/', $before, $match)) {
+            return $this->controllerMethodItems($match[1], $match[2]);
+        }
+
+        $columnPattern = '/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::(' . implode('|', self::COLUMN_METHODS) . ')\(\s*\'([^\']*)$/';
+        if (preg_match($columnPattern, $before, $match)) {
+            $columns = $this->symbols->columnsFor($match[1]);
+            $types = $this->symbols->columnTypesFor($match[1]);
+
+            return $this->quotedItems(
+                $columns,
+                $match[3],
+                $line,
+                $character,
+                5,
+                static fn (string $label): string => (string) ($types[$label] ?? 'column')
+            );
+        }
+
+        if (preg_match('/\$request->([A-Za-z0-9_]*)$/', $before, $match)) {
+            [$fields, $rules] = $this->requestContext($uri, $text, $line);
+
+            return $this->quotedItems(
+                $fields,
+                $match[1],
+                $line,
+                $character,
+                5,
+                static fn (string $field): string => $rules[$field] ?? 'request field'
+            );
+        }
+
+        if (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]*)$/', $before, $match)) {
+            $type = $this->inferVariableType($text, $match[1]);
+            if ($type !== null) {
+                return $this->memberItems($type, $match[2]);
+            }
+        }
+
+        if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]*)$/', $before, $match)) {
+            return $this->items($match[1], $match[2]);
+        }
+
+        return [];
+    }
+
+    private function configItems(string $prefix, int $line, int $character): array
+    {
+        $config = $this->symbols?->config() ?? [];
+        $labels = array_keys($config);
+        $details = [];
+        foreach ($config as $key => $entry) {
+            $details[$key] = ($entry['leaf'] ?? false ? 'value' : 'group')
+                . ($entry['file'] ? ' · ' . basename((string) $entry['file']) : '');
+        }
+
+        return $this->quotedItems($labels, $prefix, $line, $character, 9, static fn (string $label): string => $details[$label] ?? 'config');
+    }
+
+    private function viewItems(string $prefix, int $line, int $character): array
+    {
+        $views = $this->symbols?->views() ?? [];
+
+        return $this->quotedItems(
+            array_keys($views),
+            $prefix,
+            $line,
+            $character,
+            9,
+            static fn (string $label): string => $views[$label] ?? 'view'
+        );
+    }
+
+    private function routeItems(string $prefix, int $line, int $character): array
+    {
+        $routes = $this->symbols?->routes() ?? [];
+        $details = [];
+        foreach ($routes as $name => $route) {
+            $details[$name] = implode('|', $route['methods'] ?? []) . ' ' . ($route['uri'] ?? '');
+        }
+
+        return $this->quotedItems(
+            array_keys($routes),
+            $prefix,
+            $line,
+            $character,
+            9,
+            static fn (string $label): string => $details[$label] ?? 'route'
+        );
+    }
+
+    private function envItems(string $prefix, int $line, int $character): array
+    {
+        return $this->quotedItems(
+            $this->symbols?->envKeys() ?? [],
+            $prefix,
+            $line,
+            $character,
+            9,
+            static fn (string $label): string => 'env'
+        );
+    }
+
+    private function controllerMethodItems(string $class, string $prefix): array
+    {
+        $controller = $this->symbols?->controllerFor($class);
+        if ($controller === null) {
+            return [];
+        }
+        $lower = strtolower($prefix);
+        $items = [];
+        foreach ($controller['methods'] ?? [] as $method) {
+            if ($lower !== '' && !str_contains(strtolower($method['name']), $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => $method['name'],
+                'kind' => 2,
+                'detail' => $method['signature'],
+                'documentation' => ['kind' => 'markdown', 'value' => $this->markdown($method)],
+                'insertText' => $method['name'],
+                'sortText' => (str_starts_with(strtolower($method['name']), $lower) ? '0-' : '1-') . $method['name'],
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
+    }
+
+    private function requestFieldItems(string $uri, string $text, int $line, int $character, string $prefix): array
+    {
+        [$fields, $rules] = $this->requestContext($uri, $text, $line);
+
+        return $this->quotedItems(
+            $fields,
+            $prefix,
+            $line,
+            $character,
+            5,
+            static fn (string $field): string => $rules[$field] ?? 'request field'
+        );
+    }
+
+    private function ruleItems(string $typed, int $line, int $character): array
+    {
+        $segments = explode('|', $typed);
+        $prefix = strtolower((string) array_pop($segments));
+        $start = max(0, $character - strlen($prefix));
+        $items = [];
+        foreach (self::VALIDATION_RULES as $rule => $doc) {
+            if ($prefix !== '' && !str_starts_with($rule, $prefix)) {
+                continue;
+            }
+            $items[] = [
+                'label' => $rule,
+                'kind' => 14,
+                'detail' => $doc,
+                'documentation' => ['kind' => 'markdown', 'value' => "**{$rule}**\n\n{$doc}"],
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => $rule,
+                ],
+                'sortText' => (str_starts_with($rule, $prefix) ? '0-' : '1-') . $rule,
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
+    }
+
+    /**
+     * @return array{0: list<string>, 1: array<string, string>}
+     */
+    private function requestContext(string $uri, string $text, int $line): array
+    {
+        $fields = [];
+        $rules = [];
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $class = $this->classFromFile($path);
+        $method = $this->currentMethodName($text, $line);
+
+        if ($class !== null) {
+            if ($method !== null) {
+                $info = $this->symbols?->requestInfo($class, $method);
+                if ($info !== null) {
+                    $fields = array_merge($fields, $info['fields'] ?? []);
+                    $rules += $info['rules'] ?? [];
+                    $formRequest = $info['formRequest'] ?? null;
+                    if ($formRequest !== null) {
+                        $request = $this->symbols?->formRequests()[$formRequest] ?? null;
+                        if ($request !== null) {
+                            $fields = array_merge($fields, $request['fields'] ?? []);
+                            $rules += $request['rules'] ?? [];
+                        }
+                    }
+                }
+            }
+            $own = $this->symbols?->formRequests()[$class] ?? null;
+            if ($own !== null) {
+                $fields = array_merge($fields, $own['fields'] ?? []);
+                $rules += $own['rules'] ?? [];
+            }
+        }
+
+        if (preg_match_all('/\$request->(?:input|get|post|has|filled|string|integer|boolean|date|array)\(\s*[\'"]([A-Za-z0-9_.*]+)[\'"]/', $text, $matches)) {
+            $fields = array_merge($fields, $matches[1]);
+        }
+
+        return [array_values(array_unique($fields)), $rules];
+    }
+
+    private function currentMethodName(string $text, int $line): ?string
+    {
+        $lines = preg_split('/\R/', $text) ?: [];
+        for ($i = min($line, count($lines) - 1); $i >= 0; $i--) {
+            if (preg_match('/function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $lines[$i], $match)) {
+                return $match[1];
+            }
+        }
+
+        return null;
+    }
+
+    private function isValidationContext(string $text, int $line): bool
+    {
+        $lines = preg_split('/\R/', $text) ?: [];
+        $context = implode("\n", array_slice($lines, max(0, $line - 4), 6));
+
+        return (bool) preg_match('/validate\s*\(|function\s+rules\s*\(|=>\s*\[?\s*[\'"]/', $context);
+    }
+
+    private function memberItems(string $class, string $prefix): array
+    {
+        $lower = strtolower($prefix);
+        $items = [];
+        $model = $this->symbols?->modelFor($class);
+        if ($model !== null) {
+            foreach ($model['relations'] ?? [] as $name => $relation) {
+                if (!$this->matches($name, $lower)) {
+                    continue;
+                }
+                $detail = (string) ($relation['type'] ?? 'relation') . ' → ' . (string) ($relation['related'] ?? '');
+                $items[] = $this->fieldItem($name, 7, $detail, '0-', 'relation');
+            }
+            $types = $model['columnTypes'] ?? [];
+            $casts = $model['casts'] ?? [];
+            foreach ($model['columns'] ?? [] as $column) {
+                if (!$this->matches($column, $lower)) {
+                    continue;
+                }
+                $type = (string) ($casts[$column] ?? $types[$column] ?? 'column');
+                $items[] = $this->fieldItem($column, 5, $type, '1-', isset($casts[$column]) ? 'cast' : 'column');
+            }
+            foreach ($model['accessors'] ?? [] as $name => $accessor) {
+                if (!$this->matches((string) $name, $lower)) {
+                    continue;
+                }
+                $items[] = $this->fieldItem((string) $name, 5, (string) ($accessor['type'] ?? 'accessor'), '1-', 'accessor');
+            }
+        }
+        foreach ($this->items($class, $prefix) as $item) {
+            $items[] = $item;
+        }
+
+        $seen = [];
+        $unique = [];
+        foreach ($items as $item) {
+            if (isset($seen[$item['label']])) {
+                continue;
+            }
+            $seen[$item['label']] = true;
+            $unique[] = $item;
+        }
+
+        return array_slice($unique, 0, self::MAX_ITEMS);
+    }
+
+    private function fieldItem(string $name, int $kind, string $detail, string $sortPrefix, string $note): array
+    {
+        return [
+            'label' => $name,
+            'kind' => $kind,
+            'detail' => $detail,
+            'documentation' => ['kind' => 'markdown', 'value' => "```php\n{$detail}\n```\n\n{$note}"],
+            'insertText' => $name,
+            'sortText' => $sortPrefix . $name,
+        ];
+    }
+
+    /**
+     * Items inside a quoted string. Uses an explicit textEdit so the whole
+     * prefix is replaced, not just the last dot segment.
+     */
+    private function quotedItems(array $labels, string $prefix, int $line, int $character, int $kind, callable $detail): array
+    {
+        $lower = strtolower($prefix);
+        $start = max(0, $character - strlen($prefix));
+        $items = [];
+        foreach ($labels as $label) {
+            $label = (string) $label;
+            if ($lower !== '' && !str_contains(strtolower($label), $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => $label,
+                'kind' => $kind,
+                'detail' => $detail($label),
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => $label,
+                ],
+                'sortText' => (str_starts_with(strtolower($label), $lower) ? '0-' : '1-') . $label,
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
+    }
+
+    private function items(string $class, string $prefix): array
+    {
+        $methods = $this->symbols?->methodsFor($class) ?? [];
+        if ($methods === []) {
+            return [];
+        }
+        $lower = strtolower($prefix);
+        $filtered = array_values(array_filter($methods, static function (array $method) use ($lower): bool {
+            return $lower === '' || str_contains(strtolower($method['name']), $lower);
+        }));
+        usort($filtered, static function (array $a, array $b) use ($lower): int {
+            $aStart = str_starts_with(strtolower($a['name']), $lower) ? 0 : 1;
+            $bStart = str_starts_with(strtolower($b['name']), $lower) ? 0 : 1;
+
+            return [$aStart, strtolower($a['name'])] <=> [$bStart, strtolower($b['name'])];
+        });
+
+        $items = [];
+        foreach (array_slice($filtered, 0, self::MAX_ITEMS) as $method) {
+            $items[] = [
+                'label' => $method['name'],
+                'kind' => 2,
+                'detail' => $method['signature'],
+                'documentation' => ['kind' => 'markdown', 'value' => $this->markdown($method)],
+                'insertText' => $method['name'],
+                'sortText' => sprintf('2-%d-%s', str_starts_with(strtolower($method['name']), $lower) ? 0 : 1, $method['name']),
+            ];
+        }
+
+        return $items;
+    }
+
+    /* ------------------------------------------------------------------ hover */
+
+    private function hover(array $params): ?array
+    {
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $lineNo = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $text = $this->documents[$uri] ?? '';
+        $lines = preg_split('/\R/', $text) ?: [];
+        $line = $lines[$lineNo] ?? '';
+        if ($this->symbols === null) {
+            return null;
+        }
+
+        foreach (['/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]+)/', '/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]+)/'] as $pattern) {
+            if (!preg_match_all($pattern, $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                continue;
+            }
+            foreach ($matches as $match) {
+                $start = $match[2][1];
+                $end = $start + strlen($match[2][0]);
+                if ($character < $start || $character > $end) {
+                    continue;
+                }
+                $class = $match[1][0];
+                if ($match[0][0][0] === '$') {
+                    $class = $this->inferVariableType($text, $class) ?? $class;
+                }
+                $info = $this->methodByName($class, $match[2][0]);
+                if ($info !== null) {
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => $this->markdown($info)],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $start],
+                            'end' => ['line' => $lineNo, 'character' => $end],
+                        ],
+                    ];
+                }
+            }
+        }
+
+        if (preg_match_all('/\b(config|view|route|env)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                $start = $match[2][1];
+                $end = $start + strlen($match[2][0]);
+                if ($character < $start || $character > $end) {
+                    continue;
+                }
+                $value = $this->resolveStringCall($match[1][0], $match[2][0]);
+                if ($value !== null) {
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => "```\n{$match[1][0]}('{$match[2][0]}')\n```\n\n{$value}"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $start],
+                            'end' => ['line' => $lineNo, 'character' => $end],
+                        ],
+                    ];
+                }
+            }
+        }
+
+        if (preg_match_all('/\$request->([A-Za-z0-9_]+)/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                [, $rules] = $this->requestContext($uri, $text, $lineNo);
+                $rule = $rules[$match[1][0]] ?? null;
+                if ($rule !== null) {
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => "`{$match[1][0]}`\n\nValidation: `{$rule}`"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $match[1][1]],
+                            'end' => ['line' => $lineNo, 'character' => $match[1][1] + strlen($match[1][0])],
+                        ],
+                    ];
+                }
+            }
+        }
+
+        if (preg_match_all('/\$request->(?:input|get|post|has|filled|string|integer|boolean|date|array)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                [, $rules] = $this->requestContext($uri, $text, $lineNo);
+                $rule = $rules[$match[1][0]] ?? null;
+                if ($rule !== null) {
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => "`{$match[1][0]}`\n\nValidation: `{$rule}`"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $match[1][1]],
+                            'end' => ['line' => $lineNo, 'character' => $match[1][1] + strlen($match[1][0])],
+                        ],
+                    ];
+                }
+            }
+        }
+
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $declared = $this->declaredMethodAt($line, $character);
+        if ($declared !== null) {
+            $class = $this->classFromFile($path);
+            if ($class !== null) {
+                $routes = $this->symbols->routesForAction($class, $declared);
+                if ($routes !== []) {
+                    $routeLines = [];
+                    foreach ($routes as $route) {
+                        $lineText = '- `' . implode('|', $route['methods'] ?? []) . ' '
+                            . ($route['uri'] ?? '') . '`'
+                            . (($route['name'] ?? '') !== '' ? ' · `' . $route['name'] . '`' : '');
+                        if (($route['middleware'] ?? []) !== []) {
+                            $lineText .= ' · middleware: `' . implode(', ', $route['middleware']) . '`';
+                        }
+                        $routeLines[] = $lineText;
+                    }
+
+                    return ['contents' => ['kind' => 'markdown', 'value' => "**Routes**\n\n" . implode("\n", $routeLines)]];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function declaredMethodAt(string $line, int $character): ?string
+    {
+        if (!preg_match('/function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $line, $match, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+        $start = $match[1][1];
+        $end = $start + strlen($match[1][0]);
+
+        return $character >= $start - 12 && $character <= $end + 6 ? $match[1][0] : null;
+    }
+
+    private function classFromFile(string $path): ?string
+    {
+        $pos = strpos($path, '/app/');
+        if ($pos === false) {
+            return null;
+        }
+        $class = 'App\\' . str_replace(['/', '.php'], ['\\', ''], substr($path, $pos + 5));
+        foreach ($this->symbols?->controllers() ?? [] as $fqcn => $controller) {
+            if (strcasecmp($fqcn, $class) === 0) {
+                return $fqcn;
+            }
+        }
+
+        return $class;
+    }
+
+    private function routeParameterItems(string $name): array
+    {
+        $route = $this->symbols?->routes()[$name] ?? null;
+        if ($route === null) {
+            return [];
+        }
+        preg_match_all('/\{([A-Za-z0-9_]+)\??\}/', (string) ($route['uri'] ?? ''), $matches);
+        $items = [];
+        foreach (array_values(array_unique($matches[1])) as $parameter) {
+            $items[] = [
+                'label' => "'" . $parameter . "'",
+                'kind' => 5,
+                'detail' => 'route parameter',
+                'insertText' => "'" . $parameter . "' => ",
+                'sortText' => $parameter,
+            ];
+        }
+
+        return $items;
+    }
+
+    private function resolveStringCall(string $kind, string $value): ?string
+    {
+        if ($kind === 'config') {
+            return isset($this->symbols?->config()[$value]) ? 'Config key' : null;
+        }
+        if ($kind === 'view') {
+            return $this->symbols?->views()[$value] ?? null;
+        }
+        if ($kind === 'route') {
+            $route = $this->symbols?->routes()[$value] ?? null;
+            if ($route === null) {
+                return null;
+            }
+            $text = implode('|', $route['methods'] ?? []) . ' ' . ($route['uri'] ?? '');
+            if (($route['middleware'] ?? []) !== []) {
+                $text .= "\n\nMiddleware: `" . implode(', ', $route['middleware']) . '`';
+            }
+
+            return $text;
+        }
+        if ($kind === 'env') {
+            return in_array($value, $this->symbols?->envKeys() ?? [], true) ? 'Environment key' : null;
+        }
+
+        return null;
+    }
+
+    /* ------------------------------------------------------------- definition */
+
+    private function definition(array $params): ?array
+    {
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $lineNo = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $text = $this->documents[$uri] ?? '';
+        $lines = preg_split('/\R/', $text) ?: [];
+        $line = $lines[$lineNo] ?? '';
+        if ($this->symbols === null) {
+            return null;
+        }
+
+        if (preg_match_all('/\b(config|view|route)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[2][1], strlen($match[2][0]))) {
+                    continue;
+                }
+                $kind = $match[1][0];
+                $name = $match[2][0];
+                if ($kind === 'config') {
+                    $entry = $this->symbols->config()[$name] ?? null;
+
+                    return $entry && $entry['file'] ? $this->location((string) $entry['file'], 1) : null;
+                }
+                if ($kind === 'view') {
+                    $file = $this->symbols->views()[$name] ?? null;
+
+                    return $file ? $this->location($file, 1) : null;
+                }
+                $route = $this->symbols->routes()[$name] ?? null;
+                if ($route === null) {
+                    return null;
+                }
+                if (!empty($route['routeFile'])) {
+                    return $this->location((string) $route['routeFile'], (int) ($route['routeLine'] ?? 1));
+                }
+
+                return $this->location($route['file'] ?? null, $route['line'] ?? null);
+            }
+        }
+
+        if (preg_match_all('/[A-Za-z_\\\\][A-Za-z0-9_\\\\]*::class\s*,\s*[\'"]([A-Za-z0-9_]+)[\'"]/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::class/', substr($line, 0, $match[1][1]), $classMatch)) {
+                    $controller = $this->symbols->controllerFor($classMatch[1]);
+                    foreach ($controller['methods'] ?? [] as $method) {
+                        if ($method['name'] === $match[1][0] && !empty($method['file'])) {
+                            return $this->location((string) $method['file'], (int) ($method['line'] ?? 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (['/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]+)/', '/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]+)/'] as $pattern) {
+            if (!preg_match_all($pattern, $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                continue;
+            }
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[2][1], strlen($match[2][0]))) {
+                    continue;
+                }
+                $class = $match[1][0];
+                if ($match[0][0][0] === '$') {
+                    $class = $this->inferVariableType($text, $class) ?? $class;
+                    $relation = $this->symbols->relationsFor($class)[$match[2][0]] ?? null;
+                    if ($relation !== null && !empty($relation['file'])) {
+                        return $this->location((string) $relation['file'], (int) ($relation['line'] ?? 1));
+                    }
+                }
+                $info = $this->methodByName($class, $match[2][0]);
+                if ($info !== null && !empty($info['file'])) {
+                    return $this->location((string) $info['file'], (int) ($info['line'] ?? 1));
+                }
+            }
+        }
+
+        $declared = $this->declaredMethodAt($line, $character);
+        if ($declared !== null) {
+            $class = $this->classFromFile($path);
+            if ($class !== null) {
+                foreach ($this->symbols->routesForAction($class, $declared) as $route) {
+                    if (!empty($route['routeFile'])) {
+                        return $this->location((string) $route['routeFile'], (int) ($route['routeLine'] ?? 1));
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function location(?string $file, ?int $line): ?array
+    {
+        if ($file === null) {
+            return null;
+        }
+        $lineNo = max(0, ($line ?? 1) - 1);
+
+        return [
+            'uri' => 'file://' . $file,
+            'range' => [
+                'start' => ['line' => $lineNo, 'character' => 0],
+                'end' => ['line' => $lineNo, 'character' => 200],
+            ],
+        ];
+    }
+
+    private function inRange(int $character, int $start, int $length): bool
+    {
+        return $character >= $start && $character <= $start + $length;
+    }
+
+    /* ------------------------------------------------------------- diagnostics */
+
+    /**
+     * @param resource $out
+     */
+    private function publishDiagnostics($out, string $uri): void
+    {
+        $text = $this->documents[$uri] ?? null;
+        Protocol::write($out, [
+            'jsonrpc' => '2.0',
+            'method' => 'textDocument/publishDiagnostics',
+            'params' => [
+                'uri' => $uri,
+                'diagnostics' => $text === null ? [] : $this->diagnostics($text),
+            ],
+        ]);
+    }
+
+    private function diagnostics(string $text): array
+    {
+        if ($this->symbols === null) {
+            return [];
+        }
+        $lines = preg_split('/\R/', $text) ?: [];
+        if (count($lines) > 4000) {
+            return [];
+        }
+        $diagnostics = [];
+        $columnPattern = '/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::(' . implode('|', self::COLUMN_METHODS) . ')\(\s*\'([^\']*)\'/';
+
+        foreach ($lines as $lineNo => $line) {
+            $trimmed = ltrim($line);
+            if ($trimmed === '' || str_starts_with($trimmed, '//') || str_starts_with($trimmed, '#')
+                || str_starts_with($trimmed, '*') || str_starts_with($trimmed, '/*')) {
+                continue;
+            }
+
+            if (preg_match_all($columnPattern, $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                foreach ($matches as $match) {
+                    $model = $this->symbols->modelFor($match[1][0]);
+                    if ($model === null || ($model['columns'] ?? []) === []) {
+                        continue;
+                    }
+                    $column = $match[3][0];
+                    if (!in_array($column, $model['columns'], true)) {
+                        $diagnostics[] = $this->diagnostic(
+                            $lineNo,
+                            $match[3][1],
+                            strlen($column),
+                            sprintf('Column "%s" does not exist on table "%s"', $column, (string) ($model['table'] ?? '?')),
+                            'laravel.unknown_column',
+                            2
+                        );
+                    }
+                }
+            }
+
+            if (preg_match_all('/\bview\(\s*\'([^\']+)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                $views = $this->symbols->views();
+                foreach ($matches as $match) {
+                    if ($views !== [] && !isset($views[$match[1][0]])) {
+                        $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('View "%s" not found', $match[1][0]), 'laravel.unknown_view', 2);
+                    }
+                }
+            }
+
+            if (preg_match_all('/\bconfig\(\s*\'([^\']+)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                $config = $this->symbols->config();
+                foreach ($matches as $match) {
+                    if ($config !== [] && !isset($config[$match[1][0]])) {
+                        $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('Config key "%s" not found', $match[1][0]), 'laravel.unknown_config', 2);
+                    }
+                }
+            }
+
+            if (preg_match_all('/\broute\(\s*\'([^\']+)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                $routes = $this->symbols->routes();
+                foreach ($matches as $match) {
+                    if ($routes !== [] && !isset($routes[$match[1][0]])) {
+                        $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('Route "%s" not found', $match[1][0]), 'laravel.unknown_route', 2);
+                    }
+                }
+            }
+        }
+
+        return $diagnostics;
+    }
+
+    private function diagnostic(int $line, int $character, int $length, string $message, string $code, int $severity): array
+    {
+        return [
+            'range' => [
+                'start' => ['line' => $line, 'character' => $character],
+                'end' => ['line' => $line, 'character' => $character + $length],
+            ],
+            'severity' => $severity,
+            'source' => 'laravel-lsp',
+            'code' => $code,
+            'message' => $message,
+        ];
+    }
+
+    /* --------------------------------------------------------------- inlay hints */
+
+    private function inlayHints(array $params): array
+    {
+        if ($this->symbols === null) {
+            return [];
+        }
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $start = (int) ($params['range']['start']['line'] ?? 0);
+        $end = (int) ($params['range']['end']['line'] ?? PHP_INT_MAX);
+
+        $byLine = [];
+        foreach ($this->symbols->endpoints() as $route) {
+            $file = $route['file'] ?? null;
+            if ($file === null || (realpath($file) ?: $file) !== (realpath($path) ?: $path)) {
+                continue;
+            }
+            $line = (int) ($route['line'] ?? 0) - 1;
+            if ($line < $start || $line > $end) {
+                continue;
+            }
+            $label = implode('|', $route['methods'] ?? []) . ' ' . ($route['uri'] ?? '');
+            $name = (string) ($route['name'] ?? '');
+            if ($name !== '') {
+                $label .= ' · ' . $name;
+            }
+            $byLine[$line][] = $label;
+        }
+
+        $hints = [];
+        foreach ($byLine as $line => $labels) {
+            $hints[] = [
+                'position' => ['line' => $line, 'character' => 0],
+                'label' => implode('   ', array_unique($labels)),
+                'paddingRight' => true,
+            ];
+        }
+
+        return $hints;
+    }
+
+    /* ------------------------------------------------------------- code action */
+
+    private function codeActions(array $params): array
+    {
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $model = $this->symbols?->modelByFile($path);
+        if ($model === null) {
+            return [];
+        }
+        $text = $this->documents[$uri] ?? '';
+        $lines = preg_split('/\R/', $text) ?: [];
+        $classLine = max(0, ((int) ($model['line'] ?? 1)) - 1);
+        $annotations = $this->modelDocLines($model);
+
+        // A docblock directly above the class: merge into it.
+        $closing = null;
+        for ($i = $classLine - 1; $i >= 0; $i--) {
+            $prev = trim($lines[$i] ?? '');
+            if ($prev === '') {
+                continue;
+            }
+            if (str_ends_with($prev, '*/')) {
+                $closing = $i;
+            }
+            break;
+        }
+        if ($closing !== null) {
+            $opening = null;
+            for ($i = $closing; $i >= 0; $i--) {
+                if (str_contains($lines[$i] ?? '', '/**')) {
+                    $opening = $i;
+                    break;
+                }
+            }
+            if ($opening === null || $opening === $closing) {
+                return [];
+            }
+            $newText = implode('', array_map(static fn (string $line): string => $line . "\n", $annotations));
+
+            return [[
+                'title' => 'Add Laravel annotations to docblock',
+                'kind' => 'quickfix',
+                'edit' => ['changes' => [$uri => [[
+                    'range' => [
+                        'start' => ['line' => $closing, 'character' => 0],
+                        'end' => ['line' => $closing, 'character' => 0],
+                    ],
+                    'newText' => $newText,
+                ]]]],
+            ]];
+        }
+
+        // No docblock: insert above the class and any attributes.
+        $insertLine = $classLine;
+        while ($insertLine > 0) {
+            $prev = trim($lines[$insertLine - 1] ?? '');
+            if ($prev === '') {
+                break;
+            }
+            if (str_starts_with($prev, '#[') || str_ends_with($prev, ']') || str_starts_with($prev, '//')
+                || str_starts_with($prev, '*') || str_starts_with($prev, '/*')) {
+                $insertLine--;
+                continue;
+            }
+            break;
+        }
+
+        return [[
+            'title' => 'Generate Laravel docblock',
+            'kind' => 'quickfix',
+            'edit' => [
+                'changes' => [
+                    $uri => [[
+                        'range' => [
+                            'start' => ['line' => $insertLine, 'character' => 0],
+                            'end' => ['line' => $insertLine, 'character' => 0],
+                        ],
+                        'newText' => "/**\n" . implode("\n", $annotations) . "\n */\n",
+                    ]],
+                ],
+            ],
+        ]];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function modelDocLines(array $model): array
+    {
+        $lines = [];
+        $types = $model['columnTypes'] ?? [];
+        foreach ($model['columns'] ?? [] as $column) {
+            $lines[] = sprintf(' * @property %s $%s', $this->phpType((string) ($types[$column] ?? 'string')), $column);
+        }
+        foreach ($model['relations'] ?? [] as $name => $relation) {
+            $related = '\\' . ltrim((string) ($relation['related'] ?? ''), '\\');
+            $many = in_array((string) ($relation['type'] ?? ''), self::MANY_RELATIONS, true);
+            $lines[] = sprintf(' * @property-read %s $%s', $many ? $related . '[]' : $related, $name);
+        }
+        $lines[] = ' * @mixin \Illuminate\Database\Eloquent\Builder';
+
+        return $lines;
+    }
+
+    private function phpType(string $dbType): string
+    {
+        $base = strtolower((string) preg_replace('/\(.*/', '', $dbType));
+        $map = [
+            'bigint' => 'int', 'int' => 'int', 'integer' => 'int', 'mediumint' => 'int',
+            'smallint' => 'int', 'tinyint' => 'int', 'boolean' => 'bool', 'bool' => 'bool',
+            'varchar' => 'string', 'char' => 'string', 'text' => 'string', 'mediumtext' => 'string',
+            'longtext' => 'string', 'json' => 'array', 'jsonb' => 'array', 'time' => 'string',
+            'date' => '\Illuminate\Support\Carbon', 'datetime' => '\Illuminate\Support\Carbon',
+            'timestamp' => '\Illuminate\Support\Carbon', 'decimal' => 'float', 'double' => 'float',
+            'float' => 'float', 'real' => 'float', 'blob' => 'string', 'binary' => 'string',
+            'uuid' => 'string', 'enum' => 'string',
+        ];
+
+        return $map[$base] ?? 'mixed';
+    }
+
+    /* ----------------------------------------------------------------- helpers */
+
+    private function methodByName(string $class, string $name): ?array
+    {
+        foreach ($this->symbols?->methodsFor($class) ?? [] as $method) {
+            if ($method['name'] === $name) {
+                return $method;
+            }
+        }
+
+        return null;
+    }
+
+    private function markdown(array $method): string
+    {
+        $parts = ['```php', (string) ($method['signature'] ?? $method['name']), '```'];
+        if (($method['summary'] ?? '') !== '') {
+            $parts[] = $method['summary'];
+        }
+        if (($method['declaring'] ?? '') !== '') {
+            $parts[] = 'From `' . $method['declaring'] . '`';
+        }
+        if (($method['via'] ?? '') !== '' && ($method['via'] ?? '') !== ($method['declaring'] ?? '')) {
+            $parts[] = 'Through `' . $method['via'] . '`';
+        }
+
+        return implode("\n\n", $parts);
+    }
+
+    private function matches(string $name, string $lowerPrefix): bool
+    {
+        return $lowerPrefix === '' || str_contains(strtolower($name), $lowerPrefix);
+    }
+
+    private function textBefore(string $uri, int $line, int $character): ?string
+    {
+        $text = $this->documents[$uri] ?? null;
+        if ($text === null) {
+            return null;
+        }
+        $lines = preg_split('/\R/', $text) ?: [];
+        $current = $lines[$line] ?? '';
+
+        return substr($current, 0, $character);
+    }
+
+    private function inferVariableType(string $text, string $variable): ?string
+    {
+        $name = preg_quote($variable, '/');
+        $patterns = [
+            '/@var\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)\s+\$' . $name . '\b/',
+            '/\$' . $name . '\s*=\s*new\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)/',
+            '/\$' . $name . '\s*=\s*([A-Z][A-Za-z0-9_\\\\]*)::/',
+            '/([A-Z][A-Za-z0-9_\\\\]*)\s+\$' . $name . '\b/',
+        ];
+        foreach ($patterns as $pattern) {
+            if (preg_match($pattern, $text, $match)) {
+                return $match[1];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param resource $out
+     */
+    private function respond($out, int|string|null $id, mixed $result): void
+    {
+        if ($id === null) {
+            return;
+        }
+        Protocol::write($out, ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result]);
+    }
+}
