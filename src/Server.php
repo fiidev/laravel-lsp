@@ -91,10 +91,31 @@ final class Server
     public function run($in, $out): void
     {
         $this->clientOut = $out;
-        while (($message = Protocol::read($in)) !== null) {
-            $this->handle($message, $out);
-            if ($this->shutdown && ($message['method'] ?? '') === 'exit') {
-                return;
+        while (true) {
+            $read = [$in];
+            if ($this->phpactorReady && is_resource($this->phpactorOut)) {
+                $read[] = $this->phpactorOut;
+            }
+            $write = $except = null;
+            if (@stream_select($read, $write, $except, 1) < 1) {
+                continue;
+            }
+            foreach ($read as $stream) {
+                if ($stream === $in) {
+                    $message = Protocol::read($in);
+                    if ($message === null) {
+                        return;
+                    }
+                    $this->handle($message, $out);
+                    if ($this->shutdown && ($message['method'] ?? '') === 'exit') {
+                        return;
+                    }
+                    continue;
+                }
+                $message = Protocol::read($this->phpactorOut);
+                if ($message !== null) {
+                    $this->handlePhpactorMessage($message);
+                }
             }
         }
     }
@@ -128,7 +149,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.0'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.2'],
                 ]);
 
                 return;
@@ -218,8 +239,25 @@ final class Server
             $this->project = rtrim(rawurldecode((string) parse_url($root, PHP_URL_PATH)), '/');
         }
         if ($this->project !== null) {
+            $this->project = $this->laravelRoot($this->project);
             $this->symbols = new Symbols($this->ensureSymbols($this->project));
         }
+    }
+
+    /** The workspace root may be a parent of the Laravel app (e.g. eval/ vs eval/backend). */
+    private function laravelRoot(string $path): string
+    {
+        if (is_file($path . '/artisan')) {
+            return $path;
+        }
+        $candidates = glob($path . '/*/artisan') ?: [];
+        foreach ($candidates as $artisan) {
+            if (is_file(dirname($artisan) . '/composer.json')) {
+                return dirname($artisan);
+            }
+        }
+
+        return $candidates !== [] ? dirname($candidates[0]) : $path;
     }
 
     /** Introspects the project into a cache file and returns its path. */
@@ -347,16 +385,6 @@ final class Server
             return;
         }
         $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => $method, 'params' => $params]);
-        if ($method === 'textDocument/didOpen' || $method === 'textDocument/didSave') {
-            $deadline = microtime(true) + 0.3;
-            while (microtime(true) < $deadline) {
-                $message = $this->readFromPhpactor(0.05);
-                if ($message === null) {
-                    continue;
-                }
-                $this->handlePhpactorMessage($message);
-            }
-        }
     }
 
     private function sendToPhpactor(array $message): void
