@@ -149,7 +149,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.2'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.3'],
                 ]);
 
                 return;
@@ -521,6 +521,13 @@ final class Server
         }
         $text = $this->documents[$uri] ?? '';
 
+        if (preg_match('/\buse\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)$/', $before, $match)) {
+            $items = $this->namespaceItems($match[1], $line, $character);
+            if ($items !== []) {
+                return $items;
+            }
+        }
+
         if (preg_match('/\bconfig\(\s*\'([^\']*)$/', $before, $match)) {
             return $this->configItems($match[1], $line, $character);
         }
@@ -592,6 +599,62 @@ final class Server
         }
 
         return [];
+    }
+
+    private function namespaceItems(string $prefix, int $line, int $character): array
+    {
+        if ($this->project === null || !str_starts_with($prefix, 'App\\')) {
+            return [];
+        }
+        $slash = strrpos($prefix, '\\');
+        $namespace = $slash === false ? $prefix : substr($prefix, 0, $slash);
+        $typed = $slash === false ? '' : substr($prefix, $slash + 1);
+        $relative = substr($namespace, 4);
+        $dir = $this->project . '/app' . ($relative !== '' ? '/' . str_replace('\\', '/', $relative) : '');
+        if (!is_dir($dir)) {
+            return [];
+        }
+
+        $start = max(0, $character - strlen($typed));
+        $items = [];
+        foreach (scandir($dir) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $path = $dir . '/' . $entry;
+            if (is_dir($path)) {
+                $name = $entry;
+                $newText = $entry . '\\';
+                $kind = 9;
+                $detail = 'namespace';
+            } elseif (str_ends_with($entry, '.php')) {
+                $name = substr($entry, 0, -4);
+                $newText = $name;
+                $kind = 7;
+                $detail = $namespace . '\\' . $name;
+            } else {
+                continue;
+            }
+            if ($typed !== '' && stripos($name, $typed) !== 0) {
+                continue;
+            }
+            $items[] = [
+                'label' => $name,
+                'kind' => $kind,
+                'detail' => $detail,
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => $newText,
+                ],
+                'sortText' => (stripos($name, $typed) === 0 ? '0-' : '1-') . strtolower($name),
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
     }
 
     private function configItems(string $prefix, int $line, int $character): array

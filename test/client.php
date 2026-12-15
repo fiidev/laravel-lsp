@@ -70,6 +70,7 @@ Cache::ge
 config('app.na
 User::where('nope', 1);
 validate(['email' => 'requi
+use App\Models\
 PHP;
 
 $uri = 'file://' . $project . '/test.php';
@@ -109,6 +110,7 @@ $show('$user->notif', $completion(8, 20));
 $show('Cache::ge', $completion(9, 9));
 $show("config('app.na", $completion(10, 14));
 $show("rules 'requi", $completion(12, 27));
+$show('use App\\Models\\', $completion(13, 15));
 $h = $hover(7, 8);
 echo "hover User::create -> ", isset($h['contents']['value']) ? str_replace("\n", ' | ', $h['contents']['value']) : 'null', "\n";
 
