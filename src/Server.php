@@ -57,12 +57,44 @@ final class Server
         'lte' => 'Must be less than or equal.',
         'prohibited' => 'Must be absent or empty.',
     ];
+    private const BLADE_DIRECTIVES = [
+        'if' => 'Start a condition', 'elseif' => 'Another condition', 'else' => 'Otherwise',
+        'endif' => 'End a condition', 'unless' => 'Inverse condition', 'endunless' => 'End unless',
+        'foreach' => 'Loop over a collection', 'endforeach' => 'End foreach',
+        'forelse' => 'Loop with an empty fallback', 'empty' => 'Empty fallback',
+        'endforelse' => 'End forelse', 'for' => 'Numeric loop', 'endfor' => 'End for',
+        'while' => 'Loop while true', 'endwhile' => 'End while',
+        'switch' => 'Switch statement', 'case' => 'A case', 'break' => 'Break',
+        'default' => 'Default case', 'endswitch' => 'End switch',
+        'extends' => 'Extend a layout', 'section' => 'Start a section',
+        'endsection' => 'End a section', 'yield' => 'Yield a section',
+        'include' => 'Include a view', 'includeIf' => 'Include if it exists',
+        'push' => 'Push to a stack', 'endpush' => 'End push',
+        'stack' => 'Render a stack', 'once' => 'Render once', 'endonce' => 'End once',
+        'component' => 'Start a component', 'endcomponent' => 'End a component',
+        'slot' => 'Start a slot', 'endslot' => 'End a slot',
+        'props' => 'Pass props to a component', 'aware' => 'Aware data',
+        'php' => 'Raw PHP block', 'endphp' => 'End PHP block',
+        'csrf' => 'CSRF field', 'method' => 'Spoof an HTTP method',
+        'error' => 'Show validation errors', 'enderror' => 'End error block',
+        'auth' => 'Authenticated only', 'guest' => 'Guests only',
+        'can' => 'Authorize an ability', 'cannot' => 'Inverse authorize',
+        'env' => 'Environment check', 'production' => 'Production only',
+        'session' => 'Read the session', 'json' => 'JSON-encode a value',
+        'js' => 'JavaScript-encode a value', 'class' => 'Conditional classes',
+        'style' => 'Conditional styles', 'checked' => 'checked attribute',
+        'selected' => 'selected attribute', 'disabled' => 'disabled attribute',
+        'vite' => 'Vite assets', 'lang' => 'Translate a key',
+        'livewireStyles' => 'Livewire styles', 'livewireScripts' => 'Livewire scripts',
+    ];
 
     private ?Symbols $symbols = null;
     private ?string $project;
     private ?string $symbolsFile;
     /** @var array<string, string> uri => text */
     private array $documents = [];
+    /** @var array<string, string> uri => languageId */
+    private array $documentLanguages = [];
     private bool $shutdown = false;
     /** @var resource|null */
     private $clientOut = null;
@@ -149,7 +181,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.3'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.4'],
                 ]);
 
                 return;
@@ -167,6 +199,7 @@ final class Server
                 $doc = $params['textDocument'] ?? [];
                 if (isset($doc['uri'], $doc['text'])) {
                     $this->documents[$doc['uri']] = (string) $doc['text'];
+                    $this->documentLanguages[$doc['uri']] = (string) ($doc['languageId'] ?? 'php');
                     $this->publishDiagnostics($out, $doc['uri']);
                 }
                 $this->forwardLifecycle('textDocument/didOpen', $params);
@@ -194,6 +227,7 @@ final class Server
             case 'textDocument/didClose':
                 $uri = (string) ($params['textDocument']['uri'] ?? '');
                 unset($this->documents[$uri]);
+                unset($this->documentLanguages[$uri]);
                 Protocol::write($out, [
                     'jsonrpc' => '2.0',
                     'method' => 'textDocument/publishDiagnostics',
@@ -544,6 +578,19 @@ final class Server
             return $this->envItems($match[1], $line, $character);
         }
 
+        if (preg_match('/\b(?:__|trans|trans_choice)\(\s*\'([^\']*)$/', $before, $match)
+            || preg_match('/@lang\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->translationItems($match[1], $line, $character);
+        }
+
+        if (($this->documentLanguages[$uri] ?? '') === 'Blade' && preg_match('/@([a-z_]*)$/', $before, $match)) {
+            return $this->directiveItems($match[1], $line, $character);
+        }
+
+        if (preg_match('/(?:authorize|can|cannot|allows|denies)\(\s*\'([^\']*)$/', $before, $match)) {
+            return $this->policyItems($match[1], $line, $character);
+        }
+
         if (preg_match('/\$request->(input|get|post|has|filled|string|integer|boolean|date|array)\(\s*\'([^\']*)$/', $before, $match)) {
             return $this->requestFieldItems($uri, $text, $line, $character, $match[2]);
         }
@@ -711,6 +758,72 @@ final class Server
             $character,
             9,
             static fn (string $label): string => 'env'
+        );
+    }
+
+    private function translationItems(string $prefix, int $line, int $character): array
+    {
+        $translations = $this->symbols?->translations() ?? [];
+        $files = [];
+        foreach ($translations as $key => $file) {
+            $files[$key] = basename((string) $file);
+        }
+
+        return $this->quotedItems(
+            array_keys($translations),
+            $prefix,
+            $line,
+            $character,
+            9,
+            static fn (string $label): string => $files[$label] ?? 'translation'
+        );
+    }
+
+    private function directiveItems(string $prefix, int $line, int $character): array
+    {
+        $lower = strtolower($prefix);
+        $start = max(0, $character - strlen($prefix) - 1);
+        $items = [];
+        foreach (self::BLADE_DIRECTIVES as $name => $doc) {
+            if ($lower !== '' && !str_starts_with(strtolower($name), $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => '@' . $name,
+                'kind' => 14,
+                'detail' => $doc,
+                'documentation' => ['kind' => 'markdown', 'value' => "**@{$name}**\n\n{$doc}"],
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => '@' . $name,
+                ],
+                'sortText' => (str_starts_with(strtolower($name), $lower) ? '0-' : '1-') . strtolower($name),
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
+    }
+
+    private function policyItems(string $prefix, int $line, int $character): array
+    {
+        $abilities = [];
+        foreach ($this->symbols?->policies() ?? [] as $class => $policy) {
+            foreach ($policy['methods'] ?? [] as $method) {
+                $abilities[(string) $method['name']] ??= (string) $class;
+            }
+        }
+
+        return $this->quotedItems(
+            array_keys($abilities),
+            $prefix,
+            $line,
+            $character,
+            2,
+            static fn (string $label): string => $abilities[$label] ?? 'policy'
         );
     }
 
@@ -1048,6 +1161,42 @@ final class Server
             }
         }
 
+        if (preg_match_all('/\b(?:__|trans|trans_choice|@lang)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                $file = $this->symbols->translations()[$match[1][0]] ?? null;
+                if ($file !== null) {
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => "`{$match[1][0]}`\n\nTranslation: `{$file}`"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $match[1][1]],
+                            'end' => ['line' => $lineNo, 'character' => $match[1][1] + strlen($match[1][0])],
+                        ],
+                    ];
+                }
+            }
+        }
+
+        if (preg_match_all('/(?:authorize|can|cannot|allows|denies)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                $method = $this->policyMethod($match[1][0]);
+                if ($method !== null) {
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => $this->markdown($method) . "\n\nPolicy: `{$method['policy']}`"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $match[1][1]],
+                            'end' => ['line' => $lineNo, 'character' => $match[1][1] + strlen($match[1][0])],
+                        ],
+                    ];
+                }
+            }
+        }
+
         if (preg_match_all('/\$request->(?:input|get|post|has|filled|string|integer|boolean|date|array)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
             foreach ($matches as $match) {
                 if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
@@ -1212,6 +1361,29 @@ final class Server
             }
         }
 
+        if (preg_match_all('/\b(?:__|trans|trans_choice|@lang)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                $file = $this->symbols->translations()[$match[1][0]] ?? null;
+
+                return $file !== null ? $this->location($file, 1) : null;
+            }
+        }
+
+        if (preg_match_all('/(?:authorize|can|cannot|allows|denies)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
+                    continue;
+                }
+                $method = $this->policyMethod($match[1][0]);
+                if ($method !== null && !empty($method['file'])) {
+                    return $this->location((string) $method['file'], (int) ($method['line'] ?? 1));
+                }
+            }
+        }
+
         if (preg_match_all('/[A-Za-z_\\\\][A-Za-z0-9_\\\\]*::class\s*,\s*[\'"]([A-Za-z0-9_]+)[\'"]/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
             foreach ($matches as $match) {
                 if (!$this->inRange($character, $match[1][1], strlen($match[1][0]))) {
@@ -1367,6 +1539,15 @@ final class Server
                 foreach ($matches as $match) {
                     if ($routes !== [] && !isset($routes[$match[1][0]])) {
                         $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('Route "%s" not found', $match[1][0]), 'laravel.unknown_route', 2);
+                    }
+                }
+            }
+
+            if (preg_match_all('/\b(?:__|trans|trans_choice|@lang)\(\s*\'([^\']+)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                $translations = $this->symbols->translations();
+                foreach ($matches as $match) {
+                    if ($translations !== [] && !isset($translations[$match[1][0]])) {
+                        $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('Translation key "%s" not found', $match[1][0]), 'laravel.unknown_translation', 2);
                     }
                 }
             }
@@ -1560,6 +1741,21 @@ final class Server
         foreach ($this->symbols?->methodsFor($class) ?? [] as $method) {
             if ($method['name'] === $name) {
                 return $method;
+            }
+        }
+
+        return null;
+    }
+
+    private function policyMethod(string $ability): ?array
+    {
+        foreach ($this->symbols?->policies() ?? [] as $class => $policy) {
+            foreach ($policy['methods'] ?? [] as $method) {
+                if ($method['name'] === $ability) {
+                    $method['policy'] = (string) $class;
+
+                    return $method;
+                }
             }
         }
 

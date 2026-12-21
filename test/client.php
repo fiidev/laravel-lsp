@@ -71,6 +71,8 @@ config('app.na
 User::where('nope', 1);
 validate(['email' => 'requi
 use App\Models\
+__('hel
+$this->authorize('upd
 PHP;
 
 $uri = 'file://' . $project . '/test.php';
@@ -111,6 +113,8 @@ $show('Cache::ge', $completion(9, 9));
 $show("config('app.na", $completion(10, 14));
 $show("rules 'requi", $completion(12, 27));
 $show('use App\\Models\\', $completion(13, 15));
+$show('translation', $completion(14, 7));
+$show('policy ability', $completion(15, 21));
 $h = $hover(7, 8);
 echo "hover User::create -> ", isset($h['contents']['value']) ? str_replace("\n", ' | ', $h['contents']['value']) : 'null', "\n";
 
@@ -120,6 +124,13 @@ $definition = $request(['jsonrpc' => '2.0', 'method' => 'textDocument/definition
 ]]);
 $location = $definition['result'] ?? null;
 echo "definition User::create -> ", $location ? ($location['uri'] . ':' . ($location['range']['start']['line'] + 1)) : 'null', "\n";
+
+$relation = $request(['jsonrpc' => '2.0', 'method' => 'textDocument/definition', 'params' => [
+    'textDocument' => ['uri' => $uri],
+    'position' => ['line' => 8, 'character' => 13],
+]]);
+$relationLocation = $relation['result'] ?? null;
+echo "definition relation  -> ", $relationLocation ? ($relationLocation['uri'] . ':' . ($relationLocation['range']['start']['line'] + 1)) : 'null', "\n";
 
 $modelPath = $project . '/app/Models/User.php';
 if (is_file($modelPath)) {
@@ -239,6 +250,17 @@ if ($route !== null) {
         }
     }
 }
+
+$bladeUri = 'file://' . $project . '/probe.blade.php';
+$send(['jsonrpc' => '2.0', 'method' => 'textDocument/didOpen', 'params' => [
+    'textDocument' => ['uri' => $bladeUri, 'languageId' => 'Blade', 'version' => 1, 'text' => "@fo\n"],
+]]);
+$blade = $request(['jsonrpc' => '2.0', 'method' => 'textDocument/completion', 'params' => [
+    'textDocument' => ['uri' => $bladeUri],
+    'position' => ['line' => 0, 'character' => 3],
+]]);
+$bladeLabels = array_column($blade['result'] ?? [], 'label');
+echo "blade @fo        -> ", count($bladeLabels), ': ', implode(', ', array_slice($bladeLabels, 0, 5)), "\n";
 
 $send(['jsonrpc' => '2.0', 'id' => 99, 'method' => 'shutdown']);
 $receive();

@@ -208,6 +208,22 @@ final class Symbols
         return $this->section('formRequests');
     }
 
+    /**
+     * @return array<string, string>
+     */
+    public function translations(): array
+    {
+        return $this->section('translations');
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    public function policies(): array
+    {
+        return $this->section('policies');
+    }
+
     public static function short(string $fqcn): string
     {
         $pos = strrpos($fqcn, '\\');

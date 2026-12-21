@@ -88,7 +88,22 @@ function validationPairs(string $block, array &$fields, array &$rules): void
     }
 }
 
-$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => []];
+function flattenTranslations(array $values, string $prefix = ''): array
+{
+    $flat = [];
+    foreach ($values as $key => $value) {
+        $path = $prefix === '' ? (string) $key : $prefix . '.' . $key;
+        if (is_array($value)) {
+            $flat += flattenTranslations($value, $path);
+        } else {
+            $flat[$path] = true;
+        }
+    }
+
+    return $flat;
+}
+
+$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => []];
 
 $modelDir = $project . '/app/Models';
 $lint = static function (string $file): bool {
@@ -461,6 +476,68 @@ foreach (['.env', '.env.example'] as $envFile) {
             $out['env'][$match[1]] = true;
         }
     }
+}
+
+// Translation keys by dotted name.
+foreach ([$project . '/lang', $project . '/resources/lang'] as $langDir) {
+    if (!is_dir($langDir)) {
+        continue;
+    }
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($langDir, FilesystemIterator::SKIP_DOTS));
+    foreach ($iterator as $file) {
+        if (!$file->isFile()) {
+            continue;
+        }
+        $name = $file->getFilename();
+        if (str_ends_with($name, '.php')) {
+            try {
+                $values = require $file->getPathname();
+            } catch (Throwable) {
+                continue;
+            }
+            if (is_array($values)) {
+                foreach (array_keys(flattenTranslations($values)) as $key) {
+                    $out['translations'][(string) $key] = $file->getPathname();
+                }
+            }
+        } elseif (str_ends_with($name, '.json')) {
+            $values = json_decode((string) file_get_contents($file->getPathname()), true);
+            if (is_array($values)) {
+                foreach (array_keys($values) as $key) {
+                    $out['translations'][(string) $key] = $file->getPathname();
+                }
+            }
+        }
+    }
+}
+
+// Policies: abilities and the model they guard.
+$policyDir = $project . '/app/Policies';
+foreach (glob($policyDir . '/*.php') ?: [] as $file) {
+    if (!$lint($file)) {
+        continue;
+    }
+    $class = 'App\\Policies\\' . basename($file, '.php');
+    if (!class_exists($class)) {
+        continue;
+    }
+    $ref = new ReflectionClass($class);
+    if ($ref->isAbstract()) {
+        continue;
+    }
+    $base = (string) preg_replace('/Policy$/', '', $ref->getShortName());
+    $entry = ['file' => $ref->getFileName(), 'model' => null, 'methods' => []];
+    $candidate = 'App\\Models\\' . $base;
+    if (class_exists($candidate)) {
+        $entry['model'] = $candidate;
+    }
+    foreach ($ref->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+        if ($method->isConstructor() || $method->getDeclaringClass()->getName() !== $class) {
+            continue;
+        }
+        $entry['methods'][] = methodInfo($method);
+    }
+    $out['policies'][$class] = $entry;
 }
 
 echo json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
