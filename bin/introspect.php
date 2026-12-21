@@ -151,16 +151,16 @@ foreach (glob($modelDir . '/*.php') ?: [] as $file) {
         if (!is_string($cast)) {
             continue;
         }
-        $class = ltrim($cast, '\\');
-        if (str_contains($class, '\\') && enum_exists($class)) {
+        $castClass = ltrim($cast, '\\');
+        if (str_contains($castClass, '\\') && enum_exists($castClass)) {
             $cases = [];
-            foreach ($class::cases() as $case) {
+            foreach ($castClass::cases() as $case) {
                 $cases[] = [
                     'name' => $case->name,
                     'value' => $case instanceof BackedEnum ? $case->value : $case->name,
                 ];
             }
-            $entry['enumCasts'][$column] = ['class' => $class, 'cases' => $cases];
+            $entry['enumCasts'][$column] = ['class' => $castClass, 'cases' => $cases];
         }
     }
 

@@ -13,6 +13,20 @@ final class Server
         'whereDate', 'whereBetween', 'find', 'findOrFail', 'whereColumn',
     ];
     private const MANY_RELATIONS = ['HasMany', 'BelongsToMany', 'MorphMany', 'MorphToMany', 'HasManyThrough'];
+    private const COLLECTION_METHODS = [
+        'first' => 'First item', 'last' => 'Last item', 'map' => 'Transform each item',
+        'filter' => 'Keep matching items', 'each' => 'Run a callback per item',
+        'pluck' => 'Values of one key', 'count' => 'Number of items',
+        'isEmpty' => 'Whether it is empty', 'isNotEmpty' => 'Whether it has items',
+        'toArray' => 'As a PHP array', 'sortBy' => 'Sort by a key',
+        'groupBy' => 'Group by a key', 'chunk' => 'Split into chunks',
+        'take' => 'Take the first N', 'skip' => 'Skip the first N',
+        'values' => 'Reindex', 'keys' => 'The keys', 'sum' => 'Sum of values',
+        'avg' => 'Average', 'contains' => 'Whether it contains a value',
+        'where' => 'Filter by key', 'unique' => 'Remove duplicates',
+        'merge' => 'Merge another collection', 'reverse' => 'Reverse the order',
+        'slice' => 'A slice', 'push' => 'Append an item',
+    ];
     private const VALIDATION_RULES = [
         'required' => 'The field is required.',
         'nullable' => 'The field may be null.',
@@ -181,7 +195,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.5'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.6'],
                 ]);
 
                 return;
@@ -643,9 +657,12 @@ final class Server
         }
 
         if (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]*)$/', $before, $match)) {
-            $type = $this->inferVariableType($text, $match[1]);
-            if ($type !== null) {
-                return $this->memberItems($type, $match[2]);
+            $state = $this->resolveVariable($text, $match[1]);
+            if (in_array($state['kind'], ['collection', 'paginator'], true)) {
+                return $this->collectionItems($match[2]);
+            }
+            if ($state['class'] !== '') {
+                return $this->memberItems($state['class'], $match[2]);
             }
         }
 
@@ -996,6 +1013,28 @@ final class Server
         $context = implode("\n", array_slice($lines, max(0, $line - 4), 6));
 
         return (bool) preg_match('/validate\s*\(|function\s+rules\s*\(|=>\s*\[?\s*[\'"]/', $context);
+    }
+
+    private function collectionItems(string $prefix): array
+    {
+        $lower = strtolower($prefix);
+        $items = [];
+        foreach (self::COLLECTION_METHODS as $name => $doc) {
+            if (!$this->matches($name, $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => $name,
+                'kind' => 2,
+                'detail' => 'Collection method',
+                'documentation' => ['kind' => 'markdown', 'value' => "**{$name}**\n\n{$doc}"],
+                'insertText' => $name,
+                'sortText' => (str_starts_with(strtolower($name), $lower) ? '0-' : '1-') . strtolower($name),
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
     }
 
     private function memberItems(string $class, string $prefix): array
@@ -1863,22 +1902,162 @@ final class Server
         return substr($current, 0, $character);
     }
 
-    private function inferVariableType(string $text, string $variable): ?string
+    /**
+     * Resolves a variable to what it holds: a model, a collection, a builder…
+     *
+     * @return array{kind: string, class: string}
+     */
+    private function resolveVariable(string $text, string $variable, int $depth = 0): array
     {
+        if ($depth > 4) {
+            return ['kind' => 'unknown', 'class' => ''];
+        }
         $name = preg_quote($variable, '/');
-        $patterns = [
-            '/@var\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)\s+\$' . $name . '\b/',
-            '/\$' . $name . '\s*=\s*new\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)/',
-            '/\$' . $name . '\s*=\s*([A-Z][A-Za-z0-9_\\\\]*)::/',
-            '/([A-Z][A-Za-z0-9_\\\\]*)\s+\$' . $name . '\b/',
-        ];
-        foreach ($patterns as $pattern) {
-            if (preg_match($pattern, $text, $match)) {
-                return $match[1];
+
+        if (preg_match('/@var\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)\s+\$' . $name . '\b/', $text, $match)) {
+            return ['kind' => 'model', 'class' => $match[1]];
+        }
+
+        if (preg_match_all('/foreach\s*\(\s*\$([A-Za-z_]\w*)\s+as\s+\$' . $name . '\b/', $text, $matches)) {
+            for ($i = count($matches[0]) - 1; $i >= 0; $i--) {
+                $source = $this->resolveVariable($text, $matches[1][$i], $depth + 1);
+                if (in_array($source['kind'], ['collection', 'paginator'], true)) {
+                    return ['kind' => 'model', 'class' => $source['class']];
+                }
             }
         }
 
-        return null;
+        if (preg_match_all('/\$' . $name . '\s*=\s*([^;]+);/', $text, $matches, PREG_SET_ORDER)) {
+            $last = end($matches);
+
+            return $this->resolveExpression($text, trim((string) $last[1]), $depth);
+        }
+
+        if (preg_match('/([A-Z][A-Za-z0-9_\\\\]*)\s+\$' . $name . '\b/', $text, $match)) {
+            return ['kind' => 'model', 'class' => $match[1]];
+        }
+
+        return ['kind' => 'unknown', 'class' => ''];
+    }
+
+    /**
+     * @return array{kind: string, class: string}
+     */
+    private function resolveExpression(string $text, string $expression, int $depth): array
+    {
+        if (preg_match('/^\$([A-Za-z_]\w*)/', $expression, $match)) {
+            $state = $this->resolveVariable($text, $match[1], $depth + 1);
+
+            return $this->applyChain($state, substr($expression, strlen($match[0])));
+        }
+        if (preg_match('/^new\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)/', $expression, $match)) {
+            return $this->applyChain(['kind' => 'model', 'class' => $match[1]], substr($expression, strlen($match[0])));
+        }
+        if (preg_match('/^([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)\s*::/', $expression, $match)) {
+            return $this->applyChain(['kind' => 'model', 'class' => $match[1]], substr($expression, strlen($match[1])));
+        }
+
+        return ['kind' => 'unknown', 'class' => ''];
+    }
+
+    /**
+     * @param array{kind: string, class: string} $state
+     * @return array{kind: string, class: string}
+     */
+    private function applyChain(array $state, string $chain): array
+    {
+        if (!preg_match_all('/(::|->)\s*([A-Za-z_][A-Za-z0-9_]*)(\s*\([^;]*?\))?/', $chain, $matches, PREG_SET_ORDER)) {
+            return $state;
+        }
+        foreach ($matches as $match) {
+            $state = $this->applyMember($state, $match[2], isset($match[3]) && $match[3] !== '');
+            if (in_array($state['kind'], ['scalar', 'unknown'], true)) {
+                break;
+            }
+        }
+
+        return $state;
+    }
+
+    /**
+     * @param array{kind: string, class: string} $state
+     * @return array{kind: string, class: string}
+     */
+    private function applyMember(array $state, string $name, bool $call): array
+    {
+        $class = $state['class'];
+
+        if (in_array($state['kind'], ['collection', 'paginator'], true)) {
+            if (in_array($name, ['first', 'last', 'find', 'firstOrFail', 'sole'], true)) {
+                return ['kind' => 'model', 'class' => $class];
+            }
+            if (in_array($name, ['pluck', 'count', 'sum', 'avg', 'min', 'max', 'toArray', 'keys'], true)) {
+                return ['kind' => 'scalar', 'class' => $class];
+            }
+
+            return $state;
+        }
+
+        $model = $this->symbols?->modelFor($class);
+        if ($model !== null) {
+            $relation = $model['relations'][$name] ?? null;
+            if ($relation !== null) {
+                $many = in_array((string) ($relation['type'] ?? ''), self::MANY_RELATIONS, true);
+
+                return ['kind' => $many ? 'collection' : 'model', 'class' => (string) ($relation['related'] ?? $class)];
+            }
+            if (!$call && in_array($name, $model['columns'] ?? [], true)) {
+                return ['kind' => 'scalar', 'class' => $class];
+            }
+            if (!$call && isset($model['accessors'][$name])) {
+                return ['kind' => 'scalar', 'class' => $class];
+            }
+        }
+
+        $method = $this->methodByName($class, $name);
+        if ($method !== null) {
+            return $this->applyReturnType((string) $method['signature'], $class);
+        }
+
+        return $call ? ['kind' => 'model', 'class' => $class] : ['kind' => 'unknown', 'class' => $class];
+    }
+
+    /**
+     * @return array{kind: string, class: string}
+     */
+    private function applyReturnType(string $signature, string $class): array
+    {
+        $pos = strpos($signature, '):');
+        $return = $pos === false ? '' : strtolower(trim(substr($signature, $pos + 2)));
+        $return = trim($return, '?');
+
+        if ($return === '') {
+            return ['kind' => 'model', 'class' => $class];
+        }
+        if (str_contains($return, 'collection')) {
+            return ['kind' => 'collection', 'class' => $class];
+        }
+        if (str_contains($return, 'paginator')) {
+            return ['kind' => 'paginator', 'class' => $class];
+        }
+        if (str_contains($return, 'builder')) {
+            return ['kind' => 'builder', 'class' => $class];
+        }
+        if (str_contains($return, 'model') || in_array($return, ['static', 'self', '$this'], true)) {
+            return ['kind' => 'model', 'class' => $class];
+        }
+        if (preg_match('/void|bool|int|string|array|float|mixed/', $return)) {
+            return ['kind' => 'scalar', 'class' => $class];
+        }
+
+        return ['kind' => 'model', 'class' => $class];
+    }
+
+    private function inferVariableType(string $text, string $variable): ?string
+    {
+        $state = $this->resolveVariable($text, $variable);
+
+        return $state['class'] !== '' ? $state['class'] : null;
     }
 
     /**
