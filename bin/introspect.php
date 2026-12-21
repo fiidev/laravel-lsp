@@ -135,6 +135,7 @@ foreach (glob($modelDir . '/*.php') ?: [] as $file) {
         'columnTypes' => [],
         'fillable' => [],
         'casts' => [],
+        'enumCasts' => [],
         'relations' => [],
         'accessors' => [],
         'methods' => [],
@@ -144,6 +145,23 @@ foreach (glob($modelDir . '/*.php') ?: [] as $file) {
         $entry['fillable'] = $model->getFillable();
         $entry['casts'] = $model->getCasts();
     } catch (Throwable) {
+    }
+
+    foreach ($entry['casts'] as $column => $cast) {
+        if (!is_string($cast)) {
+            continue;
+        }
+        $class = ltrim($cast, '\\');
+        if (str_contains($class, '\\') && enum_exists($class)) {
+            $cases = [];
+            foreach ($class::cases() as $case) {
+                $cases[] = [
+                    'name' => $case->name,
+                    'value' => $case instanceof BackedEnum ? $case->value : $case->name,
+                ];
+            }
+            $entry['enumCasts'][$column] = ['class' => $class, 'cases' => $cases];
+        }
     }
 
     try {

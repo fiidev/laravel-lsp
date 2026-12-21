@@ -71,6 +71,11 @@ Neovim (built-in LSP, no plugin): copy `editors/nvim/init.lua` into your config.
 VS Code: `cd editors/vscode && npm install && npx @vscode/vsce package`, then install the
 resulting `.vsix`. The server path is a setting (`laravelLsp.serverPath`).
 
+## Credits
+
+- Enum-member completion was inspired by
+  [yzPeedro/laravel-openidea](https://github.com/yzPeedro/laravel-openidea) (MIT).
+
 ## Requirements
 
 - PHP 8.2+ on the machine (the Laravel project already needs it).

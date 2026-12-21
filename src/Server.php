@@ -181,7 +181,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.4'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.5'],
                 ]);
 
                 return;
@@ -621,6 +621,14 @@ final class Server
             );
         }
 
+        if (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]+)->([A-Za-z0-9_]*)$/', $before, $match)) {
+            $type = $this->inferVariableType($text, $match[1]);
+            $enum = $type !== null ? ($this->symbols?->modelFor($type)['enumCasts'][$match[2]] ?? null) : null;
+            if ($enum !== null) {
+                return $this->enumItems($enum, $match[3], $line, $character);
+            }
+        }
+
         if (preg_match('/\$request->([A-Za-z0-9_]*)$/', $before, $match)) {
             [$fields, $rules] = $this->requestContext($uri, $text, $line);
 
@@ -799,6 +807,38 @@ final class Server
                         'end' => ['line' => $line, 'character' => $character],
                     ],
                     'newText' => '@' . $name,
+                ],
+                'sortText' => (str_starts_with(strtolower($name), $lower) ? '0-' : '1-') . strtolower($name),
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
+    }
+
+    private function enumItems(array $enum, string $prefix, int $line, int $character): array
+    {
+        $lower = strtolower($prefix);
+        $start = max(0, $character - strlen($prefix));
+        $class = (string) ($enum['class'] ?? '');
+        $items = [];
+        foreach ($enum['cases'] ?? [] as $case) {
+            $name = (string) $case['name'];
+            if ($lower !== '' && !str_contains(strtolower($name), $lower)) {
+                continue;
+            }
+            $value = (string) ($case['value'] ?? '');
+            $items[] = [
+                'label' => $name,
+                'kind' => 20,
+                'detail' => $class . '::' . $name . ' = ' . var_export($case['value'] ?? null, true),
+                'documentation' => ['kind' => 'markdown', 'value' => "`{$class}::{$name}`\n\nValue: `{$value}`"],
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => $name,
                 ],
                 'sortText' => (str_starts_with(strtolower($name), $lower) ? '0-' : '1-') . strtolower($name),
             ];
@@ -1210,6 +1250,34 @@ final class Server
                         'range' => [
                             'start' => ['line' => $lineNo, 'character' => $match[1][1]],
                             'end' => ['line' => $lineNo, 'character' => $match[1][1] + strlen($match[1][0])],
+                        ],
+                    ];
+                }
+            }
+        }
+
+        if (preg_match_all('/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]+)->([A-Za-z0-9_]+)/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                $start = $match[3][1];
+                $end = $start + strlen($match[3][0]);
+                if ($character < $start || $character > $end) {
+                    continue;
+                }
+                $type = $this->inferVariableType($text, $match[1][0]);
+                $enum = $type !== null ? ($this->symbols->modelFor($type)['enumCasts'][$match[2][0]] ?? null) : null;
+                if ($enum === null) {
+                    continue;
+                }
+                foreach ($enum['cases'] ?? [] as $case) {
+                    if ($case['name'] !== $match[3][0]) {
+                        continue;
+                    }
+
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => "`{$enum['class']}::{$case['name']}`\n\nValue: `{$case['value']}`"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $start],
+                            'end' => ['line' => $lineNo, 'character' => $end],
                         ],
                     ];
                 }
