@@ -103,7 +103,7 @@ function flattenTranslations(array $values, string $prefix = ''): array
     return $flat;
 }
 
-$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => []];
+$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => [], 'enums' => []];
 
 $modelDir = $project . '/app/Models';
 $lint = static function (string $file): bool {
@@ -556,6 +556,32 @@ foreach (glob($policyDir . '/*.php') ?: [] as $file) {
         $entry['methods'][] = methodInfo($method);
     }
     $out['policies'][$class] = $entry;
+}
+
+// Enums, from app/Enums and from every enum cast.
+$enumDir = $project . '/app/Enums';
+if (is_dir($enumDir)) {
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($enumDir, FilesystemIterator::SKIP_DOTS));
+    foreach ($iterator as $file) {
+        if (!$file->isFile() || !str_ends_with($file->getFilename(), '.php') || !$lint($file->getPathname())) {
+            continue;
+        }
+        $relative = substr($file->getPathname(), strlen($project . '/app') + 1);
+        $class = 'App\\' . str_replace(['/', '.php'], ['\\', ''], $relative);
+        if (!enum_exists($class)) {
+            continue;
+        }
+        $cases = [];
+        foreach ($class::cases() as $case) {
+            $cases[] = ['name' => $case->name, 'value' => $case instanceof BackedEnum ? $case->value : $case->name];
+        }
+        $out['enums'][$class] = ['file' => (new ReflectionEnum($class))->getFileName(), 'cases' => $cases];
+    }
+}
+foreach ($out['models'] as $model) {
+    foreach ($model['enumCasts'] ?? [] as $enum) {
+        $out['enums'][$enum['class']] ??= ['file' => null, 'cases' => $enum['cases']];
+    }
 }
 
 echo json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;

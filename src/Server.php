@@ -195,7 +195,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.6'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.7'],
                 ]);
 
                 return;
@@ -635,6 +635,13 @@ final class Server
             );
         }
 
+        if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::where\(\s*\'([^\']+)\'\s*,\s*\'([^\']*)$/', $before, $match)) {
+            $enum = $this->symbols?->modelFor($match[1])['enumCasts'][$match[2]] ?? null;
+            if ($enum !== null) {
+                return $this->enumValueItems($enum, $match[3], $line, $character);
+            }
+        }
+
         if (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]+)->([A-Za-z0-9_]*)$/', $before, $match)) {
             $type = $this->inferVariableType($text, $match[1]);
             $enum = $type !== null ? ($this->symbols?->modelFor($type)['enumCasts'][$match[2]] ?? null) : null;
@@ -663,6 +670,13 @@ final class Server
             }
             if ($state['class'] !== '') {
                 return $this->memberItems($state['class'], $match[2]);
+            }
+        }
+
+        if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]*)$/', $before, $match)) {
+            $enum = $this->enumFor($match[1]);
+            if ($enum !== null) {
+                return $this->enumItems($enum, $match[2], $line, $character);
             }
         }
 
@@ -829,6 +843,52 @@ final class Server
             ];
         }
         usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
+    }
+
+    private function enumFor(string $class): ?array
+    {
+        $class = ltrim($class, '\\');
+        $enums = $this->symbols?->enums() ?? [];
+        if (isset($enums[$class])) {
+            return $enums[$class];
+        }
+        foreach ($enums as $fqcn => $enum) {
+            if (Symbols::short($fqcn) === $class) {
+                return $enum;
+            }
+        }
+
+        return null;
+    }
+
+    private function enumValueItems(array $enum, string $prefix, int $line, int $character): array
+    {
+        $lower = strtolower($prefix);
+        $start = max(0, $character - strlen($prefix));
+        $class = (string) ($enum['class'] ?? '');
+        $items = [];
+        foreach ($enum['cases'] ?? [] as $case) {
+            $value = (string) ($case['value'] ?? '');
+            if ($lower !== '' && !str_starts_with(strtolower($value), $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => $value,
+                'kind' => 12,
+                'detail' => $class . '::' . $case['name'],
+                'documentation' => ['kind' => 'markdown', 'value' => "`{$class}::{$case['name']}`"],
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => $value,
+                ],
+                'sortText' => $value,
+            ];
+        }
 
         return array_slice($items, 0, self::MAX_ITEMS);
     }
@@ -1323,6 +1383,33 @@ final class Server
             }
         }
 
+        if (preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]+)/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                $start = $match[2][1];
+                $end = $start + strlen($match[2][0]);
+                if ($character < $start || $character > $end) {
+                    continue;
+                }
+                $enum = $this->enumFor($match[1][0]);
+                if ($enum === null) {
+                    continue;
+                }
+                foreach ($enum['cases'] ?? [] as $case) {
+                    if ($case['name'] !== $match[2][0]) {
+                        continue;
+                    }
+
+                    return [
+                        'contents' => ['kind' => 'markdown', 'value' => "`{$match[1][0]}::{$case['name']}`\n\nValue: `{$case['value']}`"],
+                        'range' => [
+                            'start' => ['line' => $lineNo, 'character' => $start],
+                            'end' => ['line' => $lineNo, 'character' => $end],
+                        ],
+                    ];
+                }
+            }
+        }
+
         $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
         $declared = $this->declaredMethodAt($line, $character);
         if ($declared !== null) {
@@ -1655,6 +1742,26 @@ final class Server
                 foreach ($matches as $match) {
                     if ($translations !== [] && !isset($translations[$match[1][0]])) {
                         $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('Translation key "%s" not found', $match[1][0]), 'laravel.unknown_translation', 2);
+                    }
+                }
+            }
+
+            if (preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::where\(\s*\'([^\']+)\'\s*,\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                foreach ($matches as $match) {
+                    $enum = $this->symbols->modelFor($match[1][0])['enumCasts'][$match[2][0]] ?? null;
+                    if ($enum === null) {
+                        continue;
+                    }
+                    $values = array_map(static fn (array $case): string => (string) $case['value'], $enum['cases'] ?? []);
+                    if ($values !== [] && !in_array($match[3][0], $values, true)) {
+                        $diagnostics[] = $this->diagnostic(
+                            $lineNo,
+                            $match[3][1],
+                            strlen($match[3][0]),
+                            sprintf('Value "%s" is not a case of %s', $match[3][0], $enum['class']),
+                            'laravel.unknown_enum_value',
+                            2
+                        );
                     }
                 }
             }

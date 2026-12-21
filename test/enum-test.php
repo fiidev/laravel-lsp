@@ -34,6 +34,15 @@ file_put_contents($symbolsFile, json_encode([
     'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [],
     'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [],
     'policies' => [], 'controllers' => [],
+    'enums' => [
+        'App\\Enums\\Status' => [
+            'file' => null,
+            'cases' => [
+                ['name' => 'Active', 'value' => 'active'],
+                ['name' => 'Banned', 'value' => 'banned'],
+            ],
+        ],
+    ],
 ]));
 
 $process = proc_open([PHP_BINARY, __DIR__ . '/../bin/laravel-lsp', '--symbols=' . $symbolsFile], [
@@ -52,7 +61,7 @@ $send(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize', 'params' => [
 ]]);
 $read();
 
-$text = "<?php\nuse App\\Models\\User;\n/** @var User \$user */\n\$user->status->A\n\$user->status->Active\n";
+$text = "<?php\nuse App\\Models\\User;\n/** @var User \$user */\n\$user->status->A\n\$user->status->Active\n\\App\\Enums\\Status::A\nUser::where('status', 'a\n";
 $uri = 'file:///tmp/fake/test.php';
 $send(['jsonrpc' => '2.0', 'method' => 'textDocument/didOpen', 'params' => [
     'textDocument' => ['uri' => $uri, 'languageId' => 'php', 'version' => 1, 'text' => $text],
@@ -82,8 +91,34 @@ while (($message = $read()) !== null) {
     }
 }
 
+$enumClass = [];
+$send(['jsonrpc' => '2.0', 'id' => 4, 'method' => 'textDocument/completion', 'params' => [
+    'textDocument' => ['uri' => $uri],
+    'position' => ['line' => 5, 'character' => 20],
+]]);
+while (($message = $read()) !== null) {
+    if (($message['id'] ?? null) === 4) {
+        $enumClass = array_column($message['result'] ?? [], 'label');
+        break;
+    }
+}
+
+$enumValue = [];
+$send(['jsonrpc' => '2.0', 'id' => 5, 'method' => 'textDocument/completion', 'params' => [
+    'textDocument' => ['uri' => $uri],
+    'position' => ['line' => 6, 'character' => 24],
+]]);
+while (($message = $read()) !== null) {
+    if (($message['id'] ?? null) === 5) {
+        $enumValue = array_column($message['result'] ?? [], 'label');
+        break;
+    }
+}
+
 echo 'enum completion -> ', implode(', ', $completion), "\n";
 echo 'enum hover      -> ', $hover ?? 'null', "\n";
+echo 'enum class      -> ', implode(', ', $enumClass), "\n";
+echo 'enum value      -> ', implode(', ', $enumValue), "\n";
 
 $send(['jsonrpc' => '2.0', 'id' => 9, 'method' => 'shutdown']);
 $read();
@@ -91,6 +126,9 @@ $send(['jsonrpc' => '2.0', 'method' => 'exit']);
 proc_terminate($process);
 @unlink($symbolsFile);
 
-$ok = $completion === ['Active', 'Banned'] && is_string($hover) && str_contains($hover, 'App\\Enums\\Status::Active');
+$ok = $completion === ['Active', 'Banned']
+    && is_string($hover) && str_contains($hover, 'App\\Enums\\Status::Active')
+    && $enumClass === ['Active', 'Banned']
+    && $enumValue === ['active'];
 echo $ok ? "all good\n" : "failed\n";
 exit($ok ? 0 : 1);

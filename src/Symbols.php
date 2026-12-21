@@ -224,6 +224,14 @@ final class Symbols
         return $this->section('policies');
     }
 
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    public function enums(): array
+    {
+        return $this->section('enums');
+    }
+
     public static function short(string $fqcn): string
     {
         $pos = strrpos($fqcn, '\\');
