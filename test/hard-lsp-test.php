@@ -179,7 +179,16 @@ $open('file://' . $bladePath, $blade, 'Blade');
 $dirLabels = $labels($request('textDocument/completion', ['textDocument' => ['uri' => 'file://' . $bladePath], 'position' => ['line' => 0, 'character' => 3]]) ?? []);
 $check('blade @fo -> for/foreach/forelse', $dirLabels === ['@for', '@foreach', '@forelse'], implode(',', $dirLabels));
 
-/* ------------------------------------------------ 6. artisan runtime command */
+/* ------------------------------------------------ 6. inlay hints v2 */
+$hintText = "<?php\nuse App\\Models\\User;\n\$users = User::all();\n\$user = new User();\n";
+$hintUri = 'file://' . $project . '/app/Models/HintProbe.php';
+$open($hintUri, $hintText);
+$typeHints = $request('textDocument/inlayHint', ['textDocument' => ['uri' => $hintUri], 'range' => ['start' => ['line' => 0, 'character' => 0], 'end' => ['line' => 99, 'character' => 0]]]) ?? [];
+$hintLabels = array_map(static fn (array $h): string => (string) ($h['label'] ?? ''), is_array($typeHints) ? $typeHints : []);
+$check('inlay type hint for collection', in_array(': Collection<User>', $hintLabels, true), implode(' | ', $hintLabels));
+$check('inlay type hint for model', in_array(': User', $hintLabels, true), implode(' | ', $hintLabels));
+
+/* ------------------------------------------------ 7. artisan runtime command */
 $send(['jsonrpc' => '2.0', 'id' => ++$id, 'method' => 'workspace/executeCommand', 'params' => [
     'command' => 'laravel.artisan',
     'arguments' => [['command' => 'route:list']],

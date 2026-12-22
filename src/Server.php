@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.0';
+    public const VERSION = '0.8.1';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -2729,7 +2729,8 @@ final class Server
         }
 
         $hints = [];
-        $lines = preg_split('/\R/', $this->documents[$uri] ?? '') ?: [];
+        $text = $this->documents[$uri] ?? '';
+        $lines = preg_split('/\R/', $text) ?: [];
         foreach ($byLine as $line => $labels) {
             // Prefer the blank line directly above the method, like PhpStorm.
             $position = ['line' => $line, 'character' => 0];
@@ -2743,7 +2744,69 @@ final class Server
             ];
         }
 
+        $eloquent = $this->eloquent();
+        if ($eloquent === null || count($lines) > 4000) {
+            return $hints;
+        }
+        $from = max(0, $start);
+        $to = min(count($lines) - 1, $end);
+        for ($lineNo = $from; $lineNo <= $to && count($hints) < 100; $lineNo++) {
+            $line = $lines[$lineNo];
+            $trimmed = ltrim($line);
+            if ($trimmed === '' || str_starts_with($trimmed, '//') || str_starts_with($trimmed, '#')
+                || str_starts_with($trimmed, '*') || str_starts_with($trimmed, '/*')) {
+                continue;
+            }
+            if (!preg_match('/^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);\s*$/', $line, $match)) {
+                continue;
+            }
+            $expr = trim($match[2]);
+            if (!preg_match('/::|->|^new\s/', $expr)) {
+                continue;
+            }
+            try {
+                $state = $eloquent->resolveExpression($text, $expr, $path, 0);
+            } catch (\Throwable) {
+                continue;
+            }
+            $label = $this->typeHintLabel($state);
+            if ($label === null) {
+                continue;
+            }
+            $target = '$' . $match[1];
+            $hints[] = [
+                'position' => ['line' => $lineNo, 'character' => strlen($line) - strlen($trimmed) + strlen($target)],
+                'label' => ': ' . $label,
+                'paddingLeft' => true,
+            ];
+        }
+
         return $hints;
+    }
+
+    /**
+     * Short human label for an Eloquent state, or null when not useful.
+     *
+     * @param array{kind:string,class:string} $state
+     */
+    private function typeHintLabel(array $state): ?string
+    {
+        $kind = (string) ($state['kind'] ?? 'unknown');
+        $class = (string) ($state['class'] ?? '');
+        if ($class === '' || in_array($kind, ['unknown', 'scalar'], true)) {
+            return null;
+        }
+        $short = Symbols::short(ltrim($class, '\\'));
+        if ($short === '') {
+            return null;
+        }
+
+        return match ($kind) {
+            'collection' => 'Collection<' . $short . '>',
+            'paginator' => 'LengthAwarePaginator<' . $short . '>',
+            'builder' => 'Builder<' . $short . '>',
+            default => $short,
+        };
     }
 
     /* ------------------------------------------------------------- code action */
