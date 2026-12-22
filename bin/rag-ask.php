@@ -89,7 +89,13 @@ $context = implode("\n\n", $contextParts);
 $system = 'You are a Laravel and PHP expert. Prefer the provided project context over your memory. '
     . 'Use only columns, methods and classes that exist in the context when it lists them. '
     . 'If the context does not contain the answer, say so instead of inventing APIs. '
-    . 'Answer concisely with working PHP code.';
+    . 'Answer concisely with working PHP code. '
+    . 'When changing an existing file, return only the changed method or snippet, not the whole file. '
+    . 'Target Laravel 13 idioms: use the protected function casts(): array method instead of the $casts property, '
+    . 'typed scope signatures (Builder $query, string $role): Builder with @param docblocks, '
+    . 'attribute-based model configuration (#[Fillable], #[Guarded], #[Hidden]) when the file already uses it, '
+    . 'constructor promotion and readonly where natural, and strict_types declarations. '
+    . 'Example of an acceptable edit answer: "```php\npublic function scopeActive(Builder $query): Builder\n{\n    return $query->where(\'active\', true);\n}\n```".';
 
 /**
  * @return array{content: string, seconds: float, tokens: int}|null
@@ -137,8 +143,12 @@ $ask = function (string $user) use ($system): ?array {
  *
  * @return list<string>
  */
-$validate = function (string $answer) use ($symbols): array {
+$validate = function (string $answer) use ($symbols, $file): array {
     $problems = [];
+    // A truncated answer can leave the last fence unclosed; validate it too.
+    if (substr_count($answer, '```') % 2 !== 0) {
+        $answer .= "\n```";
+    }
     if (!preg_match_all('/```(?:php)?\n(.*?)```/s', $answer, $fences)) {
         return $problems;
     }
@@ -156,6 +166,24 @@ $validate = function (string $answer) use ($symbols): array {
         }
         if ($symbols === null) {
             continue;
+        }
+        // Column checks against the model in scope.
+        $model = null;
+        if (preg_match('/class\s+([A-Za-z_][A-Za-z0-9_]*)\s+extends\s+Model/', $code, $cm)) {
+            $model = $symbols->modelFor($cm[1]);
+        } elseif ($file !== null) {
+            $model = $symbols->modelByFile($file);
+        }
+        if (is_array($model) && ($model['columns'] ?? []) !== []) {
+            $columns = array_map('strval', (array) $model['columns']);
+            if (preg_match_all("/->(?:where|whereDate|whereIn|orderBy|pluck|select|groupBy|whereNull|whereNotNull|find|value)\\s*\\(\\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]/", $code, $columnCalls)) {
+                foreach (array_unique($columnCalls[1]) as $column) {
+                    if (!in_array($column, $columns, true)) {
+                        $problems[] = "fence " . ($index + 1) . " uses column '{$column}' which does not exist on table '"
+                            . (string) ($model['table'] ?? '?') . "' (columns: " . implode(', ', $columns) . ")";
+                    }
+                }
+            }
         }
         if (preg_match_all('/([A-Z][A-Za-z0-9_\\\\]*)::([a-z][A-Za-z0-9_]*)\s*\(/', $code, $calls, PREG_SET_ORDER)) {
             foreach ($calls as $call) {
@@ -198,7 +226,8 @@ while ($problems !== [] && $attempts <= $retries) {
     $attempts++;
     fwrite(STDERR, "validation found " . count($problems) . " problem(s), retrying:\n  - " . implode("\n  - ", $problems) . "\n");
     $retryPrompt = $user . "\n\nYour previous answer had these problems:\n- " . implode("\n- ", $problems)
-        . "\n\nFix them and answer again with complete code.";
+        . "\n\nFix them. Return only the changed method or snippet, never the whole file. "
+        . "If a requested column, method or class does not exist, say so plainly and do not invent it.";
     $retry = $ask($retryPrompt);
     if ($retry === null) {
         break;
