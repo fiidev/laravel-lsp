@@ -36,7 +36,7 @@ final class Actions
         $model = $this->modelForMethod($text, $method, $path);
         $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
         $requestVar = null;
-        if (preg_match('/(?:\\\\?[A-Za-z_][A-Za-z0-9_\\\\]*Request)\s+\$([A-Za-z_][A-Za-z0-9_]*)/', $method['signature'], $rm)) {
+        if (preg_match('/(?:\\\\?[A-Za-z0-9_\\\\]*Request)\s+\$([A-Za-z_][A-Za-z0-9_]*)/', $method['signature'], $rm)) {
             $requestVar = $rm[1];
         } elseif (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)\s*->\s*(?:validate|validated|input|all|only|except|safe)\s*\(/', $body, $rm)) {
             $requestVar = $rm[1];
