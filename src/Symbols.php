@@ -121,6 +121,28 @@ final class Symbols
     }
 
     /**
+     * Variables each Blade view receives, by dotted view name.
+     *
+     * @return array<string, list<string>>
+     */
+    public function viewData(): array
+    {
+        return $this->section('viewData');
+    }
+
+    public function viewNameForFile(string $file): ?string
+    {
+        $real = realpath($file) ?: $file;
+        foreach ($this->views() as $name => $path) {
+            if ((realpath($path) ?: $path) === $real) {
+                return (string) $name;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @return array<string, array<string, mixed>>
      */
     public function routes(): array

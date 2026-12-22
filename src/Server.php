@@ -195,7 +195,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.9'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.5.0'],
                 ]);
 
                 return;
@@ -674,7 +674,7 @@ final class Server
         }
 
         if (($this->documentLanguages[$uri] ?? '') === 'Blade' && preg_match('/\$([A-Za-z0-9_]*)$/', $before, $match)) {
-            return $this->bladeVariableItems($match[1], $line, $character);
+            return $this->bladeVariableItems($match[1], $line, $character, $uri);
         }
 
         if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::factory\(\)->([A-Za-z0-9_]*)$/', $before, $match)) {
@@ -955,7 +955,7 @@ final class Server
         );
     }
 
-    private function bladeVariableItems(string $prefix, int $line, int $character): array
+    private function bladeVariableItems(string $prefix, int $line, int $character, string $uri): array
     {
         $variables = [
             'loop' => 'The @foreach loop variable',
@@ -966,6 +966,29 @@ final class Server
             'attributes' => 'Component attributes',
             '__env' => 'The view environment',
         ];
+
+        $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $view = $this->symbols?->viewNameForFile($path);
+        if ($view !== null) {
+            foreach ($this->symbols?->viewData()[$view] ?? [] as $name) {
+                $variables[$name] ??= 'Passed by the controller';
+            }
+        }
+        if (preg_match_all('/@props\(\s*\[(.*?)\]/s', $text, $matches)) {
+            foreach ($matches[1] as $list) {
+                if (preg_match_all('/[\'"]([A-Za-z0-9_]+)[\'"]/', $list, $names)) {
+                    foreach ($names[1] as $name) {
+                        $variables[$name] ??= 'Component prop';
+                    }
+                }
+            }
+        }
+        if (preg_match_all('/@foreach\s*\([^)]*\bas\s+\$([A-Za-z_]\w*)/', $text, $matches)) {
+            foreach ($matches[1] as $name) {
+                $variables[$name] ??= 'Loop item';
+            }
+        }
         $lower = strtolower($prefix);
         $start = max(0, $character - strlen($prefix) - 1);
         $items = [];
@@ -1851,6 +1874,75 @@ final class Server
                             2
                         );
                     }
+                }
+            }
+        }
+
+        return array_merge($diagnostics, $this->n1Diagnostics($text));
+    }
+
+    /**
+     * Flags a relation read inside a loop over a collection that did not
+     * eager load it.
+     */
+    private function n1Diagnostics(string $text): array
+    {
+        if ($this->symbols === null) {
+            return [];
+        }
+        $lines = preg_split('/\R/', $text) ?: [];
+        $collections = [];
+        foreach ($lines as $line) {
+            if (preg_match('/\$([A-Za-z_]\w*)\s*=\s*([A-Z][A-Za-z0-9_\\\\]*)::([^;]+);/', $line, $match)) {
+                $state = $this->resolveExpression($text, $match[2] . '::' . $match[3], 0);
+                if ($state['kind'] === 'collection') {
+                    preg_match_all('/with\(\s*\[?\s*[\'"]([^\'"]+)[\'"]/', $match[3], $loaded);
+                    $collections[$match[1]] = ['class' => $state['class'], 'loaded' => $loaded[1]];
+                }
+            }
+        }
+
+        $diagnostics = [];
+        $reported = [];
+        foreach ($lines as $index => $line) {
+            if (!preg_match('/foreach\s*\(\s*\$([A-Za-z_]\w*)\s+as\s+\$([A-Za-z_]\w*)/', $line, $match)) {
+                continue;
+            }
+            $source = $collections[$match[1]] ?? null;
+            if ($source === null) {
+                continue;
+            }
+            $depth = 0;
+            $end = $index;
+            for ($i = $index; $i < count($lines); $i++) {
+                $depth += substr_count($lines[$i], '{') - substr_count($lines[$i], '}');
+                if ($i > $index && $depth <= 0) {
+                    $end = $i;
+                    break;
+                }
+            }
+            for ($i = $index; $i <= $end; $i++) {
+                if (!preg_match_all('/\$' . preg_quote($match[2], '/') . '->([A-Za-z_]\w*)/', $lines[$i], $accessed, PREG_OFFSET_CAPTURE)) {
+                    continue;
+                }
+                foreach ($accessed[1] as $access) {
+                    $name = $access[0];
+                    $key = $match[1] . ':' . $name;
+                    if (isset($reported[$key]) || in_array($name, $source['loaded'], true)) {
+                        continue;
+                    }
+                    if (!isset($this->symbols->relationsFor($source['class'])[$name])) {
+                        continue;
+                    }
+                    $reported[$key] = true;
+                    $diagnostics[] = $this->diagnostic(
+                        $i,
+                        $access[1],
+                        strlen($name),
+                        sprintf('Possible N+1: relation "%s" accessed in a loop over %s. Eager load it with with(\'%s\').', $name, Symbols::short($source['class']), $name),
+                        'laravel.n1',
+                        2
+                    );
                 }
             }
         }

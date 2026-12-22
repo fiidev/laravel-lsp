@@ -43,7 +43,11 @@ Laravel-aware LSP for Zed. No `laravel-ide-helper`, no changes to the project.
   validation rules for request fields.
 - Go to definition: methods, relations, config keys, Blade views, named routes,
   and controller methods to their route registration.
-- Diagnostics: unknown model column, view, config key and route name.
+- Diagnostics: unknown model column, view, config key, route name, translation key,
+  enum value, `env()` outside config, and possible N+1 relation access.
+- Quick fixes: "did you mean" replacement for every unknown-* diagnostic.
+- Blade: directive completion, `$loop`/`$errors`/props/loop items, and variables the
+  controller passes to that view.
 - Code action: generate or merge model docblock (`@property`, `@property-read`,
   `@mixin Builder`).
 - Inlay hints: HTTP method, URI and route name above controller methods.

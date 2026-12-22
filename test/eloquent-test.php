@@ -62,12 +62,23 @@ $posts = $user->posts;
 $posts->
 $first = $user->posts()->first();
 $first->
+$users2 = User::all();
+foreach ($users2 as $u2) {
+    $u2->posts;
+}
 PHP;
 
 $uri = 'file:///tmp/fake/eloquent.php';
 $send(['jsonrpc' => '2.0', 'method' => 'textDocument/didOpen', 'params' => [
     'textDocument' => ['uri' => $uri, 'languageId' => 'php', 'version' => 1, 'text' => $text],
 ]]);
+
+$published = $read();
+$n1 = array_filter(
+    $published['params']['diagnostics'] ?? [],
+    static fn (array $diagnostic): bool => ($diagnostic['code'] ?? '') === 'laravel.n1'
+);
+echo 'n1 diagnostic -> ', count($n1), "\n";
 
 $labelsAt = static function (int $id, int $line, int $character) use ($send, $read, $uri): array {
     $send(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'textDocument/completion', 'params' => [
@@ -99,6 +110,7 @@ proc_terminate($process);
 
 $ok = in_array('name', $foreachItem, true)
     && in_array('first', $relation, true)
-    && in_array('title', $chain, true);
+    && in_array('title', $chain, true)
+    && count($n1) === 1;
 echo $ok ? "all good\n" : "failed\n";
 exit($ok ? 0 : 1);

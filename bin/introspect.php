@@ -103,7 +103,7 @@ function flattenTranslations(array $values, string $prefix = ''): array
     return $flat;
 }
 
-$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => [], 'enums' => [], 'factories' => []];
+$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => [], 'enums' => [], 'factories' => [], 'viewData' => []];
 
 $modelDir = $project . '/app/Models';
 $lint = static function (string $file): bool {
@@ -627,6 +627,42 @@ foreach ($out['models'] as $model) {
     foreach ($model['enumCasts'] ?? [] as $enum) {
         $out['enums'][$enum['class']] ??= ['file' => null, 'cases' => $enum['cases']];
     }
+}
+
+// Variables each Blade view receives from view('name', [...]).
+$appDir = $project . '/app';
+if (is_dir($appDir)) {
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($appDir, FilesystemIterator::SKIP_DOTS));
+    foreach ($iterator as $file) {
+        if (!$file->isFile() || !str_ends_with($file->getFilename(), '.php')) {
+            continue;
+        }
+        $source = (string) file_get_contents($file->getPathname());
+        if (!str_contains($source, 'view(')) {
+            continue;
+        }
+        if (preg_match_all('/view\(\s*[\'"]([^\'"]+)[\'"]\s*,\s*\[(.*?)\]\s*\)/s', $source, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                $keys = [];
+                if (preg_match_all('/[\'"]([A-Za-z0-9_]+)[\'"]\s*=>/', $match[2], $keyMatch)) {
+                    $keys = $keyMatch[1];
+                }
+                if (preg_match_all('/compact\(\s*([^)]*)\)/', $match[2], $compact)) {
+                    foreach ($compact[1] as $list) {
+                        if (preg_match_all('/[\'"]([A-Za-z0-9_]+)[\'"]/', $list, $names)) {
+                            $keys = array_merge($keys, $names[1]);
+                        }
+                    }
+                }
+                foreach (array_unique($keys) as $key) {
+                    $out['viewData'][$match[1]][$key] = true;
+                }
+            }
+        }
+    }
+}
+foreach ($out['viewData'] as $name => $keys) {
+    $out['viewData'][$name] = array_keys($keys);
 }
 
 echo json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
