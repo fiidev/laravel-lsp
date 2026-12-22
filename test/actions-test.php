@@ -83,10 +83,20 @@ $params = static fn (int $line): array => [
     'context' => ['diagnostics' => []],
 ];
 
+$find = static function (array $list, string $needle): ?array {
+    foreach ($list as $entry) {
+        if (str_contains((string) ($entry['title'] ?? ''), $needle)) {
+            return $entry;
+        }
+    }
+
+    return null;
+};
+
 // store(): no validate block -> insert one
 $result = $actions->codeActions($uri, $store, $controllerPath, $params(10));
-assert_count(1, $result, 'store generates one action');
-$action = $result[0];
+$action = $find($result, 'Add validation from User');
+assert_true($action !== null, 'store generates the validation action');
 assert_same('Add validation from User', $action['title'] ?? null, 'store action title');
 $edit = $action['edit']['changes'][$uri][0] ?? [];
 $inserted = (string) ($edit['newText'] ?? '');
@@ -98,16 +108,38 @@ assert_contains("'active' => 'required|boolean'", $inserted, 'boolean rule');
 assert_true(!str_contains($inserted, "'created_at'"), 'timestamps skipped');
 assert_same(11, $edit['range']['start']['line'] ?? null, 'inserts after opening brace');
 
+// store(): extraction into a FormRequest
+$extract = $find($result, 'Extract validation to StoreUserRequest');
+assert_true($extract !== null, 'store generates the FormRequest extraction');
+$changes = $extract['edit']['documentChanges'] ?? [];
+assert_same('create', $changes[0]['kind'] ?? null, 'extraction creates the request file');
+assert_true(str_ends_with((string) ($changes[0]['uri'] ?? ''), '/app/Http/Requests/StoreUserRequest.php'), 'request file path');
+$classText = (string) ($changes[1]['edits'][0]['newText'] ?? '');
+assert_contains('class StoreUserRequest extends FormRequest', $classText, 'request class content');
+assert_contains("'email' => 'required|email'", $classText, 'request rules from model');
+$controllerEdits = $changes[2]['edits'] ?? [];
+$controllerText = implode("\n", array_map(static fn (array $e): string => (string) ($e['newText'] ?? ''), $controllerEdits));
+assert_contains('StoreUserRequest', $controllerText, 'parameter type replaced');
+assert_contains('use App\\Http\\Requests\\StoreUserRequest;', $controllerText, 'import added');
+
 // update(): merge missing keys into the existing block
 $result = $actions->codeActions($uri, $store, $controllerPath, $params(17));
-assert_count(1, $result, 'update generates one action');
-$action = $result[0];
+$action = $find($result, 'missing validation');
+assert_true($action !== null, 'update generates the merge action');
 assert_contains('missing validation', $action['title'] ?? '', 'update action title');
 $edit = $action['edit']['changes'][$uri][0] ?? [];
 $merged = (string) ($edit['newText'] ?? '');
 assert_true(!str_contains($merged, "'name' =>"), 'existing field not duplicated');
 assert_contains("'email' => 'sometimes|email'", $merged, 'missing field merged');
 assert_same(18, $edit['range']['start']['line'] ?? null, 'merge at closing bracket');
+
+$extractUpdate = $find($result, 'Extract validation to UpdateUserRequest');
+assert_true($extractUpdate !== null, 'update generates the FormRequest extraction');
+$updateChanges = $extractUpdate['edit']['documentChanges'] ?? [];
+$updateControllerEdits = end($updateChanges)['edits'] ?? [];
+$updateText = implode("\n", array_map(static fn (array $e): string => (string) ($e['newText'] ?? ''), $updateControllerEdits));
+assert_contains('$request->validated()', $updateText, 'validate replaced by validated()');
+assert_contains('UpdateUserRequest', $updateText, 'update parameter type replaced');
 
 // non-controller file -> nothing
 $plain = $dir . '/app/Models/User.php';

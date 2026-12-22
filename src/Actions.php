@@ -48,13 +48,17 @@ final class Actions
         $lines = preg_split('/\R/', $text) ?: [];
 
         $validate = $this->validateBlock($text, $method);
+        $actions = [];
+        $extract = $this->extractFormRequestAction($uri, $text, $method, $fqcn, $rules, $validate);
+        if ($extract !== null) {
+            $actions[] = $extract;
+        }
         if ($validate === null) {
             $indent = $this->bodyIndent($lines, $method);
             $entries = $this->renderRules($rules, $indent . '    ');
             $insertLine = $method['openLine'] + 1;
             $newText = $indent . '$request->validate([' . "\n" . $entries . "\n" . $indent . ']);' . "\n";
-
-            return [[
+            $actions[] = [
                 'title' => 'Add validation from ' . $short,
                 'kind' => 'quickfix',
                 'isPreferred' => true,
@@ -65,31 +69,248 @@ final class Actions
                     ],
                     'newText' => $newText,
                 ]]]],
-            ]];
+            ];
+
+            return $actions;
         }
 
         $existing = $this->existingKeys($validate['inner']);
         $missing = array_diff_key($rules, array_fill_keys($existing, true));
-        if ($missing === []) {
-            return [];
+        if ($missing !== []) {
+            $indent = $validate['indent'] !== '' ? $validate['indent'] : $this->bodyIndent($lines, $method) . '    ';
+            $entries = $this->renderRules($missing, $indent);
+            $insertLine = $validate['closeLine'];
+            $actions[] = [
+                'title' => sprintf('Add %d missing validation rule%s from %s', count($missing), count($missing) === 1 ? '' : 's', $short),
+                'kind' => 'quickfix',
+                'isPreferred' => true,
+                'edit' => ['changes' => [$uri => [[
+                    'range' => [
+                        'start' => ['line' => $insertLine, 'character' => 0],
+                        'end' => ['line' => $insertLine, 'character' => 0],
+                    ],
+                    'newText' => $entries . "\n",
+                ]]]],
+            ];
         }
-        $indent = $validate['indent'] !== '' ? $validate['indent'] : $this->bodyIndent($lines, $method) . '    ';
-        $entries = $this->renderRules($missing, $indent);
-        $insertLine = $validate['closeLine'];
-        $newText = $entries . "\n";
 
-        return [[
-            'title' => sprintf('Add %d missing validation rule%s from %s', count($missing), count($missing) === 1 ? '' : 's', $short),
-            'kind' => 'quickfix',
-            'isPreferred' => true,
-            'edit' => ['changes' => [$uri => [[
+        return $actions;
+    }
+
+    /**
+     * Extracts the method's validation into a FormRequest class and rewires
+     * the controller (parameter type, import, validated()).
+     *
+     * @param array{name:string, startLine:int, openLine:int, bodyStart:int, bodyEnd:int, signature:string} $method
+     * @param array<string, list<string>> $modelRules
+     * @param array{inner:string, closeLine:int, indent:string, open:int, close:int, statementStart:int, statementEnd:int}|null $validate
+     * @return array<string, mixed>|null
+     */
+    private function extractFormRequestAction(string $uri, string $text, array $method, string $fqcn, array $modelRules, ?array $validate): ?array
+    {
+        if ($this->project === null || !is_dir($this->project . '/app')) {
+            return null;
+        }
+        if (!preg_match('/\b(?:\\\\?[A-Za-z_][A-Za-z0-9_\\\\]*)\s+\$request\b/', $method['signature'], $paramMatch, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+        $paramText = (string) $paramMatch[0][0];
+        if (!str_ends_with(trim(explode(' ', trim($paramText))[0] ?? ''), 'Request')) {
+            return null;
+        }
+        $typeText = trim(explode(' ', trim($paramText))[0] ?? '');
+        if ($typeText !== 'Request' && !str_ends_with($typeText, '\\Request')) {
+            return null;
+        }
+
+        $short = Symbols::short($fqcn);
+        $class = ucfirst($method['name']) . $short . 'Request';
+        $namespace = 'App\\Http\\Requests';
+        $requestPath = $this->project . '/app/Http/Requests/' . $class . '.php';
+        $requestUri = 'file://' . $requestPath;
+        $requestExists = is_file($requestPath);
+
+        $existingRules = $validate !== null ? $this->parseValidateRules($validate['inner']) : [];
+        $rules = $existingRules;
+        foreach ($modelRules as $field => $list) {
+            if (!isset($rules[$field])) {
+                $rules[$field] = $list;
+            }
+        }
+        if ($rules === []) {
+            return null;
+        }
+
+        $signatureOffset = $this->lineOffset($text, $method['startLine'])
+            + (int) strpos((string) (preg_split('/\R/', $text)[$method['startLine']] ?? ''), 'function');
+        $paramOffset = $signatureOffset + (int) $paramMatch[0][1];
+        $typeOffset = $paramOffset + (int) strpos($paramText, $typeText);
+        [$typeLine, $typeChar] = $this->positionAt($text, $typeOffset);
+
+        $edits = [];
+        $edits[] = [
+            'range' => [
+                'start' => ['line' => $typeLine, 'character' => $typeChar],
+                'end' => ['line' => $typeLine, 'character' => $typeChar + strlen($typeText)],
+            ],
+            'newText' => $class,
+        ];
+        $importLine = $this->importInsertLine($text);
+        $edits[] = [
+            'range' => [
+                'start' => ['line' => $importLine, 'character' => 0],
+                'end' => ['line' => $importLine, 'character' => 0],
+            ],
+            'newText' => 'use ' . $namespace . '\\' . $class . ";\n",
+        ];
+        if ($validate !== null) {
+            [$startLine, $startChar] = $this->positionAt($text, $validate['statementStart']);
+            [$endLine, $endChar] = $this->positionAt($text, $validate['statementEnd']);
+            $edits[] = [
                 'range' => [
-                    'start' => ['line' => $insertLine, 'character' => 0],
-                    'end' => ['line' => $insertLine, 'character' => 0],
+                    'start' => ['line' => $startLine, 'character' => $startChar],
+                    'end' => ['line' => $endLine, 'character' => $endChar],
                 ],
-                'newText' => $newText,
-            ]]]],
-        ]];
+                'newText' => '$request->validated()',
+            ];
+        }
+
+        $documentChanges = [];
+        if (!$requestExists) {
+            $documentChanges[] = ['kind' => 'create', 'uri' => $requestUri, 'options' => ['ignoreIfExists' => true]];
+            $documentChanges[] = [
+                'textDocument' => ['uri' => $requestUri, 'version' => null],
+                'edits' => [[
+                    'range' => [
+                        'start' => ['line' => 0, 'character' => 0],
+                        'end' => ['line' => 0, 'character' => 0],
+                    ],
+                    'newText' => $this->renderRequestClass($class, $rules),
+                ]],
+            ];
+        }
+        $documentChanges[] = [
+            'textDocument' => ['uri' => $uri, 'version' => null],
+            'edits' => $edits,
+        ];
+
+        return [
+            'title' => 'Extract validation to ' . $class,
+            'kind' => 'refactor.extract',
+            'isPreferred' => false,
+            'edit' => ['documentChanges' => $documentChanges],
+        ];
+    }
+
+    /**
+     * @param array<string, list<string>> $rules
+     */
+    private function renderRequestClass(string $class, array $rules): string
+    {
+        $lines = [];
+        foreach ($rules as $field => $list) {
+            $lines[] = "            '" . $field . "' => '" . implode('|', $list) . "',";
+        }
+        $ruleLines = implode("\n", $lines);
+
+        return <<<PHP
+<?php
+
+namespace App\\Http\\Requests;
+
+use Illuminate\\Foundation\\Http\\FormRequest;
+
+class {$class} extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function rules(): array
+    {
+        return [
+{$ruleLines}
+        ];
+    }
+}
+
+PHP;
+    }
+
+    /**
+     * Parses `'field' => 'rule|rule'` / `'field' => ['rule', ...]` entries.
+     *
+     * @return array<string, list<string>>
+     */
+    private function parseValidateRules(string $inner): array
+    {
+        $rules = [];
+        foreach ($this->splitTopLevel($inner) as $entry) {
+            if (!preg_match('/^\s*[\'"]([^\'"]+)[\'"]\s*=>\s*(.+?)\s*$/s', $entry, $match)) {
+                continue;
+            }
+            $field = $match[1];
+            $raw = trim($match[2]);
+            $list = [];
+            if (str_starts_with($raw, '[')) {
+                $parts = $this->splitTopLevel(substr($raw, 1, strrpos($raw, ']') !== false ? strrpos($raw, ']') - 1 : null));
+                foreach ($parts as $part) {
+                    $part = trim($part);
+                    if ($part !== '') {
+                        $list[] = trim($part, " \t'\"");
+                    }
+                }
+            } else {
+                foreach (explode('|', trim($raw, " \t'\"")) as $part) {
+                    if (trim($part) !== '') {
+                        $list[] = trim($part);
+                    }
+                }
+            }
+            if ($list !== []) {
+                $rules[$field] = $list;
+            }
+        }
+
+        return $rules;
+    }
+
+    private function lineOffset(string $text, int $line): int
+    {
+        $lines = preg_split('/\R/', $text) ?: [];
+        $offset = 0;
+        for ($i = 0; $i < $line && isset($lines[$i]); $i++) {
+            $offset += strlen($lines[$i]) + 1;
+        }
+
+        return $offset;
+    }
+
+    private function importInsertLine(string $text): int
+    {
+        $lines = preg_split('/\R/', $text) ?: [];
+        $line = 0;
+        foreach ($lines as $index => $content) {
+            if (preg_match('/^use\s+[A-Za-z_\\\\][A-Za-z0-9_\\\\]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;/', $content)) {
+                $line = $index + 1;
+            }
+            if (preg_match('/^(namespace|class)\b/', $content) && $line > 0) {
+                break;
+            }
+        }
+        if ($line === 0) {
+            foreach ($lines as $index => $content) {
+                if (preg_match('/^namespace\b/', $content)) {
+                    return $index + 2;
+                }
+            }
+        }
+
+        return $line;
     }
 
     private function isControllerPath(string $path): bool
@@ -344,10 +565,25 @@ final class Actions
         if (!preg_match('/\$request\s*->\s*validate\s*\(\s*\[/', $body, $match, PREG_OFFSET_CAPTURE)) {
             return null;
         }
-        $open = $method['bodyStart'] + (int) $match[0][1] + strlen((string) $match[0][0]) - 1;
+        $statementStart = $method['bodyStart'] + (int) $match[0][1];
+        $open = $statementStart + strlen((string) $match[0][0]) - 1;
         $close = $this->matchBracket($text, $open);
         if ($close === null) {
             return null;
+        }
+        $statementEnd = $close + 1;
+        $length = strlen($text);
+        while ($statementEnd < $length && ctype_space($text[$statementEnd])) {
+            $statementEnd++;
+        }
+        if (($text[$statementEnd] ?? '') === ')') {
+            $statementEnd++;
+            while ($statementEnd < $length && ctype_space($text[$statementEnd])) {
+                $statementEnd++;
+            }
+            if (($text[$statementEnd] ?? '') === ';') {
+                $statementEnd++;
+            }
         }
         $inner = substr($text, $open + 1, $close - $open - 1);
         [$closeLine] = $this->positionAt($text, $close);
@@ -360,7 +596,15 @@ final class Actions
             }
         }
 
-        return ['inner' => $inner, 'closeLine' => $closeLine, 'indent' => $indent];
+        return [
+            'inner' => $inner,
+            'closeLine' => $closeLine,
+            'indent' => $indent,
+            'open' => $open,
+            'close' => $close,
+            'statementStart' => $statementStart,
+            'statementEnd' => $statementEnd,
+        ];
     }
 
     private function matchBracket(string $text, int $open): ?int
