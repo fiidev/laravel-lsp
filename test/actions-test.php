@@ -90,11 +90,11 @@ $action = $result[0];
 assert_same('Add validation from User', $action['title'] ?? null, 'store action title');
 $edit = $action['edit']['changes'][$uri][0] ?? [];
 $inserted = (string) ($edit['newText'] ?? '');
-assert_contains("'name' => ['required', 'string', 'max:255']", $inserted, 'name rule with max');
-assert_contains("'email' => ['required', 'email']", $inserted, 'email rule');
-assert_contains("'status' => ['required', 'in:active,inactive']", $inserted, 'enum in rule');
-assert_contains("'provider_id' => ['required', 'integer', 'exists:providers,id']", $inserted, 'foreign key exists rule');
-assert_contains("'active' => ['required', 'boolean']", $inserted, 'boolean rule');
+assert_contains("'name' => 'required|string|max:255'", $inserted, 'name rule with max');
+assert_contains("'email' => 'required|email'", $inserted, 'email rule');
+assert_contains("'status' => 'required|in:active,inactive'", $inserted, 'enum in rule');
+assert_contains("'provider_id' => 'required|integer|exists:providers,id'", $inserted, 'foreign key exists rule');
+assert_contains("'active' => 'required|boolean'", $inserted, 'boolean rule');
 assert_true(!str_contains($inserted, "'created_at'"), 'timestamps skipped');
 assert_same(11, $edit['range']['start']['line'] ?? null, 'inserts after opening brace');
 
@@ -106,7 +106,7 @@ assert_contains('missing validation', $action['title'] ?? '', 'update action tit
 $edit = $action['edit']['changes'][$uri][0] ?? [];
 $merged = (string) ($edit['newText'] ?? '');
 assert_true(!str_contains($merged, "'name' =>"), 'existing field not duplicated');
-assert_contains("'email' => ['sometimes', 'email']", $merged, 'missing field merged');
+assert_contains("'email' => 'sometimes|email'", $merged, 'missing field merged');
 assert_same(18, $edit['range']['start']['line'] ?? null, 'merge at closing bracket');
 
 // non-controller file -> nothing

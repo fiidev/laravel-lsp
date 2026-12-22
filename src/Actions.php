@@ -463,10 +463,7 @@ final class Actions
     {
         $lines = [];
         foreach ($rules as $field => $list) {
-            $lines[] = $indent . "'" . $field . "' => [" . implode(', ', array_map(
-                static fn (string $rule): string => "'" . $rule . "'",
-                $list
-            )) . '],';
+            $lines[] = $indent . "'" . $field . "' => '" . implode('|', $list) . "',";
         }
 
         return implode("\n", $lines);
