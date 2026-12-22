@@ -195,7 +195,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.8'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.9'],
                 ]);
 
                 return;
@@ -1917,6 +1917,112 @@ final class Server
     /* ------------------------------------------------------------- code action */
 
     private function codeActions(array $params): array
+    {
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+
+        return array_merge(
+            $this->quickFixActions($uri, $this->documents[$uri] ?? '', $params['context']['diagnostics'] ?? []),
+            $this->docblockActions($params)
+        );
+    }
+
+    /**
+     * "Did you mean" fixes for our own diagnostics.
+     */
+    private function quickFixActions(string $uri, string $text, array $diagnostics): array
+    {
+        if ($this->symbols === null) {
+            return [];
+        }
+        $lines = preg_split('/\R/', $text) ?: [];
+        $actions = [];
+        foreach ($diagnostics as $diagnostic) {
+            if (($diagnostic['source'] ?? '') !== 'laravel-lsp') {
+                continue;
+            }
+            $range = $diagnostic['range'] ?? null;
+            if (!is_array($range)) {
+                continue;
+            }
+            $lineNo = (int) ($range['start']['line'] ?? 0);
+            $start = (int) ($range['start']['character'] ?? 0);
+            $end = (int) ($range['end']['character'] ?? $start);
+            $value = substr($lines[$lineNo] ?? '', $start, $end - $start);
+            if ($value === '') {
+                continue;
+            }
+            $candidates = $this->candidatesFor((string) ($diagnostic['code'] ?? ''), $lines[$lineNo] ?? '', $value);
+            $nearest = $this->nearest($value, $candidates);
+            if ($nearest === null) {
+                continue;
+            }
+            $actions[] = [
+                'title' => sprintf('Replace "%s" with "%s"', $value, $nearest),
+                'kind' => 'quickfix',
+                'diagnostics' => [$diagnostic],
+                'isPreferred' => true,
+                'edit' => ['changes' => [$uri => [[
+                    'range' => $range,
+                    'newText' => $nearest,
+                ]]]],
+            ];
+        }
+
+        return $actions;
+    }
+
+    private function candidatesFor(string $code, string $line, string $value): array
+    {
+        if ($code === 'laravel.unknown_column') {
+            if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::/', $line, $match)) {
+                return $this->symbols?->columnsFor($match[1]) ?? [];
+            }
+
+            return [];
+        }
+        if ($code === 'laravel.unknown_view') {
+            return array_keys($this->symbols?->views() ?? []);
+        }
+        if ($code === 'laravel.unknown_config') {
+            return array_keys($this->symbols?->config() ?? []);
+        }
+        if ($code === 'laravel.unknown_route') {
+            return array_keys($this->symbols?->routes() ?? []);
+        }
+        if ($code === 'laravel.unknown_translation') {
+            return array_keys($this->symbols?->translations() ?? []);
+        }
+        if ($code === 'laravel.unknown_enum_value') {
+            if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::where\(\s*\'([^\']+)\'/', $line, $match)) {
+                $enum = $this->symbols?->modelFor($match[1])['enumCasts'][$match[2]] ?? null;
+                if ($enum !== null) {
+                    return array_map(static fn (array $case): string => (string) $case['value'], $enum['cases'] ?? []);
+                }
+            }
+
+            return [];
+        }
+
+        return [];
+    }
+
+    private function nearest(string $value, array $candidates): ?string
+    {
+        $best = null;
+        $bestDistance = PHP_INT_MAX;
+        foreach ($candidates as $candidate) {
+            $distance = levenshtein(strtolower($value), strtolower((string) $candidate));
+            if ($distance < $bestDistance) {
+                $bestDistance = $distance;
+                $best = (string) $candidate;
+            }
+        }
+        $limit = max(2, (int) floor(strlen($value) / 3));
+
+        return $best !== null && $bestDistance <= $limit ? $best : null;
+    }
+
+    private function docblockActions(array $params): array
     {
         $uri = (string) ($params['textDocument']['uri'] ?? '');
         $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
