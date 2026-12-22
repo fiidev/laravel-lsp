@@ -22,8 +22,11 @@ final class Actions
      */
     public function codeActions(string $uri, string $text, string $path, array $params): array
     {
-        if ($this->symbols->isEmpty() || $text === '' || !$this->isControllerPath($path)) {
+        if ($this->symbols->isEmpty() || $text === '') {
             return [];
+        }
+        if (!$this->isControllerPath($path)) {
+            return $this->modelActions($uri, $path);
         }
         $line = (int) ($params['range']['start']['line'] ?? 0);
         $method = $this->methodAt($text, $line);
@@ -326,6 +329,173 @@ PHP;
         }
 
         return false;
+    }
+
+    /**
+     * File-generation actions for a model file: policy and observer.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function modelActions(string $uri, string $path): array
+    {
+        unset($uri);
+        if ($this->project === null || !is_dir($this->project . '/app')) {
+            return [];
+        }
+        $model = $this->symbols->modelByFile($path);
+        if ($model === null) {
+            return [];
+        }
+        $fqcn = null;
+        $realPath = realpath($path) ?: $path;
+        foreach ($this->symbols->models() as $key => $entry) {
+            $file = is_array($entry) ? ($entry['file'] ?? null) : null;
+            if (is_string($file) && (realpath($file) ?: $file) === $realPath) {
+                $fqcn = (string) $key;
+                break;
+            }
+        }
+        if ($fqcn === null) {
+            return [];
+        }
+        $short = Symbols::short($fqcn);
+        $actions = [];
+        $policyPath = $this->project . '/app/Policies/' . $short . 'Policy.php';
+        if (!is_file($policyPath)) {
+            $actions[] = $this->createFileAction(
+                'Create ' . $short . 'Policy',
+                'refactor',
+                $policyPath,
+                $this->renderPolicy($short, $fqcn)
+            );
+        }
+        $observerPath = $this->project . '/app/Observers/' . $short . 'Observer.php';
+        if (!is_file($observerPath)) {
+            $actions[] = $this->createFileAction(
+                'Create ' . $short . 'Observer',
+                'refactor',
+                $observerPath,
+                $this->renderObserver($short, $fqcn)
+            );
+        }
+
+        return $actions;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function createFileAction(string $title, string $kind, string $filePath, string $content): array
+    {
+        $fileUri = 'file://' . $filePath;
+
+        return [
+            'title' => $title,
+            'kind' => $kind,
+            'edit' => ['documentChanges' => [
+                ['kind' => 'create', 'uri' => $fileUri, 'options' => ['ignoreIfExists' => true]],
+                [
+                    'textDocument' => ['uri' => $fileUri, 'version' => null],
+                    'edits' => [[
+                        'range' => [
+                            'start' => ['line' => 0, 'character' => 0],
+                            'end' => ['line' => 0, 'character' => 0],
+                        ],
+                        'newText' => $content,
+                    ]],
+                ],
+            ]],
+        ];
+    }
+
+    private function renderPolicy(string $short, string $fqcn): string
+    {
+        $model = '\\' . ltrim($fqcn, '\\');
+
+        return <<<PHP
+<?php
+
+namespace App\\Policies;
+
+use {$model};
+use App\\Models\\User;
+
+class {$short}Policy
+{
+    public function viewAny(User \$user): bool
+    {
+        return true;
+    }
+
+    public function view(User \$user, {$short} \$model): bool
+    {
+        return true;
+    }
+
+    public function create(User \$user): bool
+    {
+        return true;
+    }
+
+    public function update(User \$user, {$short} \$model): bool
+    {
+        return true;
+    }
+
+    public function delete(User \$user, {$short} \$model): bool
+    {
+        return true;
+    }
+
+    public function restore(User \$user, {$short} \$model): bool
+    {
+        return true;
+    }
+
+    public function forceDelete(User \$user, {$short} \$model): bool
+    {
+        return true;
+    }
+}
+
+PHP;
+    }
+
+    private function renderObserver(string $short, string $fqcn): string
+    {
+        $model = '\\' . ltrim($fqcn, '\\');
+
+        return <<<PHP
+<?php
+
+namespace App\\Observers;
+
+use {$model};
+
+class {$short}Observer
+{
+    public function created({$short} \$model): void
+    {
+    }
+
+    public function updated({$short} \$model): void
+    {
+    }
+
+    public function deleted({$short} \$model): void
+    {
+    }
+
+    public function restored({$short} \$model): void
+    {
+    }
+
+    public function forceDeleted({$short} \$model): void
+    {
+    }
+}
+
+PHP;
     }
 
     /**

@@ -141,8 +141,21 @@ $updateText = implode("\n", array_map(static fn (array $e): string => (string) (
 assert_contains('$request->validated()', $updateText, 'validate replaced by validated()');
 assert_contains('UpdateUserRequest', $updateText, 'update parameter type replaced');
 
+// model file -> policy + observer generation
+$modelText = "<?php\nnamespace App\\Models;\nclass User extends Model {}\n";
+$modelActions = $actions->codeActions('file://' . $dir . '/app/Models/User.php', $modelText, $dir . '/app/Models/User.php', $params(3));
+$policy = $find($modelActions, 'Create UserPolicy');
+$observer = $find($modelActions, 'Create UserObserver');
+assert_true($policy !== null && $observer !== null, 'model generates policy and observer actions');
+$policyText = (string) ($policy['edit']['documentChanges'][1]['edits'][0]['newText'] ?? '');
+assert_contains('class UserPolicy', $policyText, 'policy class content');
+assert_contains('public function update(User $user, User $model): bool', $policyText, 'policy update signature');
+$observerText = (string) ($observer['edit']['documentChanges'][1]['edits'][0]['newText'] ?? '');
+assert_contains('class UserObserver', $observerText, 'observer class content');
+assert_contains('public function created(User $model): void', $observerText, 'observer created hook');
+
 // non-controller file -> nothing
-$plain = $dir . '/app/Models/User.php';
+$plain = $dir . '/app/Services/UserService.php';
 @mkdir(dirname($plain), 0777, true);
 file_put_contents($plain, $store);
 assert_count(0, $actions->codeActions('file://' . $plain, $store, $plain, $params(10)), 'non-controller skipped');
