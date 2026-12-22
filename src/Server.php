@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.5';
+    public const VERSION = '0.8.6';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -124,6 +124,8 @@ final class Server
     private ?Blade $blade = null;
     private ?References $references = null;
     private ?Actions $actions = null;
+    private bool $clientWorkDoneProgress = false;
+    private int $progressSeq = 0;
     private int $proxyInternalId = 900000;
 
     public function __construct(?string $project = null, ?string $symbolsFile = null)
@@ -230,7 +232,9 @@ final class Server
                 return;
             case 'initialized':
                 if ($this->proxy === null && $this->initializeParams !== null) {
+                    $token = $this->progressStart('Laravel LSP', 'Starting PHP engine…');
                     $this->startProxy($this->initializeParams);
+                    $this->progressDone($token, 'Ready');
                 }
 
                 return;
@@ -615,6 +619,7 @@ final class Server
 
     private function initialize(array $params): void
     {
+        $this->clientWorkDoneProgress = (bool) ($params['capabilities']['window']['workDoneProgress'] ?? false);
         if ($this->symbols !== null) {
             return;
         }
@@ -624,8 +629,66 @@ final class Server
         }
         if ($this->project !== null) {
             $this->project = $this->laravelRoot($this->project);
+            $token = $this->progressStart('Laravel LSP', 'Indexing Laravel project…');
             $this->symbols = new Symbols($this->ensureSymbols($this->project));
+            $this->progressDone($token, 'Project indexed');
         }
+    }
+
+    /**
+     * Starts a work-done progress when the editor supports it; returns the
+     * token (empty when progress is unavailable).
+     */
+    private function progressStart(string $title, string $message): string
+    {
+        if (!$this->clientWorkDoneProgress || !is_resource($this->clientOut)) {
+            return '';
+        }
+        $token = 'laravel-lsp-' . (++$this->progressSeq);
+        Protocol::write($this->clientOut, [
+            'jsonrpc' => '2.0',
+            'id' => $this->nextInternalId(),
+            'method' => 'window/workDoneProgress/create',
+            'params' => ['token' => $token],
+        ]);
+        $this->progressValue('begin', $token, $title, $message);
+
+        return $token;
+    }
+
+    private function progressReport(string $token, string $message, ?int $percentage = null): void
+    {
+        if ($token !== '') {
+            $this->progressValue('report', $token, '', $message, $percentage);
+        }
+    }
+
+    private function progressDone(string $token, string $message = 'Done'): void
+    {
+        if ($token !== '') {
+            $this->progressValue('end', $token, '', $message);
+        }
+    }
+
+    private function progressValue(string $kind, string $token, string $title, string $message, ?int $percentage = null): void
+    {
+        if (!is_resource($this->clientOut)) {
+            return;
+        }
+        $value = ['kind' => $kind, 'title' => $title, 'cancellable' => false];
+        if ($kind !== 'end') {
+            $value['message'] = $message;
+            if ($percentage !== null) {
+                $value['percentage'] = max(0, min(100, $percentage));
+            }
+        } else {
+            $value['message'] = $message;
+        }
+        Protocol::write($this->clientOut, [
+            'jsonrpc' => '2.0',
+            'method' => '$/progress',
+            'params' => ['token' => $token, 'value' => $value],
+        ]);
     }
 
     /** The workspace root may be a parent of the Laravel app (e.g. eval/ vs eval/backend). */
@@ -842,7 +905,9 @@ final class Server
         if ($this->project === null || !$this->isIndexedPath($uri)) {
             return;
         }
+        $token = $this->progressStart('Laravel LSP', 'Re-indexing project…');
         $this->symbols = new Symbols($this->ensureSymbols($this->project, true));
+        $this->progressDone($token, 'Project re-indexed');
         $this->inspections = null;
         $this->eloquent = null;
         $this->blade = null;

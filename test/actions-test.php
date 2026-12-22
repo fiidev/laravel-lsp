@@ -88,6 +88,15 @@ class UserController extends Controller
 
         return $user;
     }
+
+    public function storeAlt(Request $req)
+    {
+        $req->validate([
+            'name' => 'required|string',
+        ]);
+
+        return User::create($req->all());
+    }
 }
 PHP;
 
@@ -167,6 +176,17 @@ $updateControllerEdits = end($updateChanges)['edits'] ?? [];
 $updateText = implode("\n", array_map(static fn (array $e): string => (string) ($e['newText'] ?? ''), $updateControllerEdits));
 assert_contains('$request->validated()', $updateText, 'validate replaced by validated()');
 assert_contains('UpdateUserRequest', $updateText, 'update parameter type replaced');
+
+// alternate request variable name is honoured
+$altLine = substr_count(substr($store, 0, strpos($store, 'public function storeAlt')), "\n") + 2;
+$result = $actions->codeActions($uri, $store, $controllerPath, $params($altLine));
+$altExtract = $find($result, 'Extract validation to StoreAltUserRequest');
+assert_true($altExtract !== null, 'extraction works with $req');
+$altChanges = $altExtract['edit']['documentChanges'] ?? [];
+$altLast = $altChanges === [] ? [] : end($altChanges);
+$altEdits = $altLast['edits'] ?? [];
+$altText = implode("\n", array_map(static fn (array $e): string => (string) ($e['newText'] ?? ''), $altEdits));
+assert_contains('$req->validated()', $altText, 'validated() uses the request variable name');
 
 // model file -> policy + observer generation
 $modelText = "<?php\nnamespace App\\Models;\nclass User extends Model {}\n";

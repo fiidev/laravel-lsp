@@ -39,7 +39,13 @@ final class Actions
         }
         [$fqcn, $data] = $model;
         $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
-        if (!str_contains($body, '$request')) {
+        $requestVar = null;
+        if (preg_match('/(?:\\\\?[A-Za-z_][A-Za-z0-9_\\\\]*Request)\s+\$([A-Za-z_][A-Za-z0-9_]*)/', $method['signature'], $rm)) {
+            $requestVar = $rm[1];
+        } elseif (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)\s*->\s*(?:validate|validated|input|all|only|except|safe)\s*\(/', $body, $rm)) {
+            $requestVar = $rm[1];
+        }
+        if ($requestVar === null) {
             return [];
         }
         $isUpdate = (bool) preg_match('/update|edit|patch|put/i', $method['name']);
@@ -50,9 +56,9 @@ final class Actions
         $short = Symbols::short($fqcn);
         $lines = preg_split('/\R/', $text) ?: [];
 
-        $validate = $this->validateBlock($text, $method);
+        $validate = $this->validateBlock($text, $method, $requestVar);
         $actions = [];
-        $extract = $this->extractFormRequestAction($uri, $text, $method, $fqcn, $rules, $validate);
+        $extract = $this->extractFormRequestAction($uri, $text, $method, $fqcn, $rules, $validate, $requestVar);
         if ($extract !== null) {
             $actions[] = $extract;
         }
@@ -64,7 +70,7 @@ final class Actions
             $indent = $this->bodyIndent($lines, $method);
             $entries = $this->renderRules($rules, $indent . '    ');
             $insertLine = $method['openLine'] + 1;
-            $newText = $indent . '$request->validate([' . "\n" . $entries . "\n" . $indent . ']);' . "\n";
+            $newText = $indent . '$' . $requestVar . '->validate([' . "\n" . $entries . "\n" . $indent . ']);' . "\n";
             $actions[] = [
                 'title' => 'Add validation from ' . $short,
                 'kind' => 'quickfix',
@@ -113,12 +119,12 @@ final class Actions
      * @param array{inner:string, closeLine:int, indent:string, open:int, close:int, statementStart:int, statementEnd:int}|null $validate
      * @return array<string, mixed>|null
      */
-    private function extractFormRequestAction(string $uri, string $text, array $method, string $fqcn, array $modelRules, ?array $validate): ?array
+    private function extractFormRequestAction(string $uri, string $text, array $method, string $fqcn, array $modelRules, ?array $validate, string $requestVar = 'request'): ?array
     {
         if ($this->project === null || !is_dir($this->project . '/app')) {
             return null;
         }
-        if (!preg_match('/\b(?:\\\\?[A-Za-z_][A-Za-z0-9_\\\\]*)\s+\$request\b/', $method['signature'], $paramMatch, PREG_OFFSET_CAPTURE)) {
+        if (!preg_match('/\b(?:\\\\?[A-Za-z_][A-Za-z0-9_\\\\]*)\s+\$' . preg_quote($requestVar, '/') . '\b/', $method['signature'], $paramMatch, PREG_OFFSET_CAPTURE)) {
             return null;
         }
         $paramText = (string) $paramMatch[0][0];
@@ -178,7 +184,7 @@ final class Actions
                     'start' => ['line' => $startLine, 'character' => $startChar],
                     'end' => ['line' => $endLine, 'character' => $endChar],
                 ],
-                'newText' => '$request->validated()',
+                'newText' => '$' . $requestVar . '->validated()',
             ];
         }
 
@@ -1023,10 +1029,10 @@ PHP;
      * @param array{bodyStart:int, bodyEnd:int} $method
      * @return array{inner:string, closeLine:int, indent:string}|null
      */
-    private function validateBlock(string $text, array $method): ?array
+    private function validateBlock(string $text, array $method, string $requestVar = 'request'): ?array
     {
         $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
-        if (!preg_match('/\$request\s*->\s*validate\s*\(\s*\[/', $body, $match, PREG_OFFSET_CAPTURE)) {
+        if (!preg_match('/\$' . preg_quote($requestVar, '/') . '\s*->\s*validate\s*\(\s*\[/', $body, $match, PREG_OFFSET_CAPTURE)) {
             return null;
         }
         $statementStart = $method['bodyStart'] + (int) $match[0][1];
