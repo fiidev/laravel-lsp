@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.6.3';
+    public const VERSION = '0.6.4';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -749,6 +749,11 @@ final class Server
         }
         // Inside quoted strings or Blade contexts our list is authoritative.
         if ($own !== [] && isset($own[0]['textEdit'])) {
+            return $own;
+        }
+        // A rich own list already covers the context; waiting for phpactor
+        // would only add latency and duplicates.
+        if (count($own) >= 100) {
             return $own;
         }
         $uri = (string) ($params['textDocument']['uri'] ?? '');

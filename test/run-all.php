@@ -19,6 +19,7 @@ foreach ($tests as $test) {
     $jobs[] = [basename($test), [PHP_BINARY, $test]];
 }
 if ($project !== null) {
+    putenv('LSP_PROJECT=' . $project);
     $jobs[] = ['client.php', [PHP_BINARY, __DIR__ . '/client.php', $project]];
 }
 
