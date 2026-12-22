@@ -413,7 +413,11 @@ final class Eloquent
             } elseif ($c === "'" || $c === '"' || $c === '`') {
                 $j = $i + 1;
                 while ($j < $len) {
-                    if ($text[$j] === '\\') {
+                    if ($text[$j] === "\n") {
+                        // Unterminated string while typing: recover at end of line.
+                        break;
+                    }
+                    if ($text[$j] === '\\' && $j + 1 < $len && $text[$j + 1] !== "\n") {
                         $j += 2;
                         continue;
                     }

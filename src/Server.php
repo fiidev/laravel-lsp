@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.7.0';
+    public const VERSION = '0.7.1';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -998,6 +998,31 @@ final class Server
             );
         }
 
+        // Multi-line statements: join the previous lines so the column (or
+        // enum value) after a dangling `Model::where(` still resolves.
+        $joined = $this->logicalBefore($text, $line, $character);
+        if ($joined !== $before && preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::(' . implode('|', self::COLUMN_METHODS) . ')\(\s*\'([^\'\n]*)$/', $joined, $all, PREG_SET_ORDER) && $all !== []) {
+            $match = end($all);
+            $columns = $this->symbols->columnsFor($match[1]);
+            $types = $this->symbols->columnTypesFor($match[1]);
+
+            return $this->quotedItems(
+                $columns,
+                $match[3],
+                $line,
+                $character,
+                5,
+                static fn (string $label): string => (string) ($types[$label] ?? 'column')
+            );
+        }
+        if ($joined !== $before && preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::where\(\s*\'([^\']+)\'\s*,\s*\'([^\'\n]*)$/', $joined, $all, PREG_SET_ORDER) && $all !== []) {
+            $match = end($all);
+            $enum = $this->symbols?->modelFor($match[1])['enumCasts'][$match[2]] ?? null;
+            if ($enum !== null) {
+                return $this->enumValueItems($enum, $match[3], $line, $character);
+            }
+        }
+
         if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::where\(\s*\'([^\']+)\'\s*,\s*\'([^\']*)$/', $before, $match)) {
             $enum = $this->symbols?->modelFor($match[1])['enumCasts'][$match[2]] ?? null;
             if ($enum !== null) {
@@ -1129,6 +1154,23 @@ final class Server
         }
 
         return $items;
+    }
+
+    /**
+     * Current line prefix plus up to 8 previous lines, for multi-line call
+     * context matching. The typed prefix always stays on the current line.
+     */
+    private function logicalBefore(string $text, int $line, int $character): string
+    {
+        $lines = preg_split('/\R/', $text) ?: [];
+        if ($line < 0 || $line >= count($lines)) {
+            return '';
+        }
+        $start = max(0, $line - 8);
+        $parts = array_slice($lines, $start, $line - $start);
+        $parts[] = substr($lines[$line], 0, max(0, $character));
+
+        return implode("\n", $parts);
     }
 
     private function namespaceItems(string $prefix, int $line, int $character): array
