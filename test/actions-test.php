@@ -188,6 +188,22 @@ $altEdits = $altLast['edits'] ?? [];
 $altText = implode("\n", array_map(static fn (array $e): string => (string) ($e['newText'] ?? ''), $altEdits));
 assert_contains('$req->validated()', $altText, 'validated() uses the request variable name');
 
+// controller without a matching model still extracts the existing validation
+$authPath = $dir . '/app/Http/Controllers/AuthProbeController.php';
+$authText = "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Illuminate\\Http\\Request;\n\nclass AuthProbeController extends Controller\n{\n    public function login(Request \$request)\n    {\n        \$request->validate([\n            'email' => 'required|email',\n        ]);\n    }\n}\n";
+file_put_contents($authPath, $authText);
+$authActions = $actions->codeActions('file://' . $authPath, $authText, $authPath, $params(10));
+$authExtract = $find($authActions, 'Extract validation to LoginAuthProbeRequest');
+assert_true($authExtract !== null, 'extraction works without a model');
+
+// model inferred from the method body
+$dashPath = $dir . '/app/Http/Controllers/DashboardController.php';
+$dashText = "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse App\\Models\\User;\nuse Illuminate\\Http\\Request;\n\nclass DashboardController extends Controller\n{\n    public function index(Request \$request)\n    {\n        \$request->validate([\n            'email' => 'required|email',\n        ]);\n        \$user = User::firstWhere('email', \$request->email);\n    }\n}\n";
+file_put_contents($dashPath, $dashText);
+$dashActions = $actions->codeActions('file://' . $dashPath, $dashText, $dashPath, $params(10));
+$dashExtract = $find($dashActions, 'Extract validation to IndexUserRequest');
+assert_true($dashExtract !== null, 'model inferred from the method body');
+
 // model file -> policy + observer generation
 $modelText = "<?php\nnamespace App\\Models;\nclass User extends Model {}\n";
 @mkdir($dir . '/app/Models', 0777, true);

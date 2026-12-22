@@ -34,10 +34,6 @@ final class Actions
             return [];
         }
         $model = $this->modelForMethod($text, $method, $path);
-        if ($model === null) {
-            return [];
-        }
-        [$fqcn, $data] = $model;
         $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
         $requestVar = null;
         if (preg_match('/(?:\\\\?[A-Za-z_][A-Za-z0-9_\\\\]*Request)\s+\$([A-Za-z_][A-Za-z0-9_]*)/', $method['signature'], $rm)) {
@@ -48,21 +44,23 @@ final class Actions
         if ($requestVar === null) {
             return [];
         }
-        $isUpdate = (bool) preg_match('/update|edit|patch|put/i', $method['name']);
-        $rules = $this->rulesFor($data, $isUpdate);
-        if ($rules === []) {
+        $validate = $this->validateBlock($text, $method, $requestVar);
+        if ($model === null && $validate === null) {
             return [];
         }
-        $short = Symbols::short($fqcn);
+        $fqcn = $model[0] ?? '';
+        $data = $model[1] ?? [];
+        $short = $fqcn !== '' ? Symbols::short($fqcn) : $this->controllerPrefix($text, $path);
+        $isUpdate = (bool) preg_match('/update|edit|patch|put/i', $method['name']);
+        $rules = $model !== null ? $this->rulesFor($data, $isUpdate) : [];
         $lines = preg_split('/\R/', $text) ?: [];
 
-        $validate = $this->validateBlock($text, $method, $requestVar);
         $actions = [];
-        $extract = $this->extractFormRequestAction($uri, $text, $method, $fqcn, $rules, $validate, $requestVar);
+        $extract = $this->extractFormRequestAction($uri, $text, $method, $short, $rules, $validate, $requestVar);
         if ($extract !== null) {
             $actions[] = $extract;
         }
-        $test = $this->testGenerationAction($text, $method, $fqcn, $validate);
+        $test = $model !== null ? $this->testGenerationAction($text, $method, $fqcn, $validate) : null;
         if ($test !== null) {
             $actions[] = $test;
         }
@@ -119,7 +117,7 @@ final class Actions
      * @param array{inner:string, closeLine:int, indent:string, open:int, close:int, statementStart:int, statementEnd:int}|null $validate
      * @return array<string, mixed>|null
      */
-    private function extractFormRequestAction(string $uri, string $text, array $method, string $fqcn, array $modelRules, ?array $validate, string $requestVar = 'request'): ?array
+    private function extractFormRequestAction(string $uri, string $text, array $method, string $classPrefix, array $modelRules, ?array $validate, string $requestVar = 'request'): ?array
     {
         if ($this->project === null || !is_dir($this->project . '/app')) {
             return null;
@@ -136,8 +134,7 @@ final class Actions
             return null;
         }
 
-        $short = Symbols::short($fqcn);
-        $class = ucfirst($method['name']) . $short . 'Request';
+        $class = ucfirst($method['name']) . $classPrefix . 'Request';
         $namespace = 'App\\Http\\Requests';
         $requestPath = $this->project . '/app/Http/Requests/' . $class . '.php';
         $requestUri = 'file://' . $requestPath;
@@ -870,8 +867,26 @@ PHP;
                 }
             }
         }
+        // Last resort: the first model referenced in the method body.
+        $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
+        if (preg_match_all('/([A-Z][A-Za-z0-9_\\\\]*)::/', $body, $uses)) {
+            foreach (array_unique($uses[1]) as $class) {
+                $model = $this->symbols->modelFor($class);
+                if ($model !== null) {
+                    return [$this->canonicalModelClass($class), $model];
+                }
+            }
+        }
 
         return null;
+    }
+
+    private function controllerPrefix(string $text, string $path): string
+    {
+        $class = $this->classFromFile($text, $path);
+        $short = $class !== null ? Symbols::short($class) : 'Controller';
+
+        return str_ends_with($short, 'Controller') ? substr($short, 0, -strlen('Controller')) : $short;
     }
 
     private function canonicalModelClass(string $class): string
