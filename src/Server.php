@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.6.2';
+    public const VERSION = '0.6.3';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -2470,9 +2470,15 @@ final class Server
         }
 
         $hints = [];
+        $lines = preg_split('/\R/', $this->documents[$uri] ?? '') ?: [];
         foreach ($byLine as $line => $labels) {
+            // Prefer the blank line directly above the method, like PhpStorm.
+            $position = ['line' => $line, 'character' => 0];
+            if ($line > 0 && trim($lines[$line - 1] ?? '') === '') {
+                $position = ['line' => $line - 1, 'character' => 0];
+            }
             $hints[] = [
-                'position' => ['line' => $line, 'character' => 0],
+                'position' => $position,
                 'label' => implode('   ', array_unique($labels)),
                 'paddingRight' => true,
             ];
