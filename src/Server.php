@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.6.5';
+    public const VERSION = '0.7.0';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -116,6 +116,7 @@ final class Server
     /** @var resource|null */
     private $clientOut = null;
     private ?Proxy $proxy = null;
+    private ?Proxy $phpBackend = null;
     /** @var array<string, mixed>|null */
     private ?array $initializeParams = null;
     private ?Inspections $inspections = null;
@@ -157,9 +158,14 @@ final class Server
             if ($this->proxy !== null && $this->proxy->isReady() && is_resource($proxyStream)) {
                 $read[] = $proxyStream;
             }
+            $backendStream = $this->phpBackend?->stream();
+            if ($this->phpBackend !== null && $this->phpBackend->isReady() && is_resource($backendStream)) {
+                $read[] = $backendStream;
+            }
             $write = $except = null;
             if (@stream_select($read, $write, $except, 1) < 1) {
                 $this->proxy?->drain();
+                $this->phpBackend?->drain();
                 continue;
             }
             foreach ($read as $stream) {
@@ -175,7 +181,11 @@ final class Server
                     }
                     continue;
                 }
-                $this->proxy?->drain();
+                if ($this->proxy !== null && $stream === $proxyStream) {
+                    $this->proxy->drain();
+                    continue;
+                }
+                $this->phpBackend?->drain();
             }
         }
     }
@@ -234,6 +244,7 @@ final class Server
                 return;
             case '$/cancelRequest':
                 $this->proxy?->notify('$/cancelRequest', $params);
+                $this->phpBackend?->notify('$/cancelRequest', $params);
 
                 return;
             case 'textDocument/didOpen':
@@ -366,8 +377,13 @@ final class Server
     private function answerOrForward($out, int|string|null $id, string $method, array $params, callable $own): void
     {
         $result = $own();
-        if ($result === null && $this->proxyReady() && $id !== null && $this->proxy->request($id, $method, $params)) {
-            return;
+        if ($result === null && $id !== null) {
+            if ($this->proxyReady() && $this->proxy->request($id, $method, $params)) {
+                return;
+            }
+            if ($this->phpBackendReady() && $this->phpBackend->request($id, $method, $params)) {
+                return;
+            }
         }
         $this->respond($out, $id, $result);
     }
@@ -377,8 +393,13 @@ final class Server
      */
     private function forwardOrNull($out, int|string|null $id, string $method, array $params): void
     {
-        if ($this->proxyReady() && $id !== null && $this->proxy->request($id, $method, $params)) {
-            return;
+        if ($id !== null) {
+            if ($this->proxyReady() && $this->proxy->request($id, $method, $params)) {
+                return;
+            }
+            if ($this->phpBackendReady() && $this->phpBackend->request($id, $method, $params)) {
+                return;
+            }
         }
         $this->respond($out, $id, null);
     }
@@ -386,6 +407,11 @@ final class Server
     private function proxyReady(): bool
     {
         return $this->proxy !== null && $this->proxy->isReady();
+    }
+
+    private function phpBackendReady(): bool
+    {
+        return $this->phpBackend !== null && $this->phpBackend->isReady();
     }
 
     private function nextInternalId(): int
@@ -554,6 +580,86 @@ final class Server
         if (!$this->proxy->start($initializeParams)) {
             $this->log('proxy: phpactor did not start');
         }
+        $this->startPhpBackend($initializeParams);
+    }
+
+    /**
+     * Second generic-PHP backend (phrost) running beside phpactor.
+     */
+    private function startPhpBackend(array $initializeParams): void
+    {
+        $command = $this->phpBackendCommand();
+        if ($command === null || $this->phpBackend !== null) {
+            return;
+        }
+        $this->phpBackend = new Proxy(
+            function (array $message): void {
+                if (is_resource($this->clientOut)) {
+                    Protocol::write($this->clientOut, $message);
+                }
+            },
+            function (string $uri): void {
+                $this->publishMergedDiagnostics(
+                    $this->clientOut,
+                    $uri,
+                    $this->ownDiagnostics[$uri] ?? [],
+                    $this->foreignDiagnostics($uri)
+                );
+            },
+            $this->project,
+            $command
+        );
+        if (!$this->phpBackend->start($initializeParams)) {
+            $this->log('proxy: generic PHP backend did not start');
+            $this->phpBackend = null;
+        }
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    private function phpBackendCommand(): ?array
+    {
+        $env = getenv('LARAVEL_LSP_PHROST');
+        if ($env === '0') {
+            return null;
+        }
+        $candidates = [];
+        if (is_string($env) && $env !== '') {
+            $candidates[] = $env;
+        }
+        $home = getenv('HOME');
+        if (is_string($home) && $home !== '') {
+            $candidates[] = $home . '/.local/bin/phrost';
+        }
+        $path = getenv('PATH');
+        if (is_string($path) && $path !== '') {
+            foreach (explode(PATH_SEPARATOR, $path) as $dir) {
+                if ($dir !== '') {
+                    $candidates[] = rtrim($dir, '/') . '/phrost';
+                }
+            }
+        }
+        foreach ($candidates as $candidate) {
+            if (is_file($candidate) && is_executable($candidate)) {
+                return [$candidate, 'serve'];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * phpactor + generic backend diagnostics for a uri.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function foreignDiagnostics(string $uri): array
+    {
+        return array_merge(
+            $this->proxy?->diagnostics($uri) ?? [],
+            $this->phpBackend?->diagnostics($uri) ?? []
+        );
     }
 
     private function stopProxy(): void
@@ -562,12 +668,19 @@ final class Server
             $this->proxy->stop();
             $this->proxy = null;
         }
+        if ($this->phpBackend !== null) {
+            $this->phpBackend->stop();
+            $this->phpBackend = null;
+        }
     }
 
     private function forwardLifecycle(string $method, array $params): void
     {
         if ($this->proxyReady()) {
             $this->proxy->notify($method, $params);
+        }
+        if ($this->phpBackendReady()) {
+            $this->phpBackend->notify($method, $params);
         }
     }
 
@@ -744,7 +857,7 @@ final class Server
     private function completion(array $params): array
     {
         $own = $this->completionOwn($params);
-        if (!$this->proxyReady()) {
+        if (!$this->proxyReady() && !$this->phpBackendReady()) {
             return $own;
         }
         // Inside quoted strings or Blade contexts our list is authoritative.
@@ -767,20 +880,34 @@ final class Server
         if ($before !== null && $this->insideQuotedString($before)) {
             return $own;
         }
-        $id = $this->nextInternalId();
-        if (!$this->proxy->requestInternal($id, 'textDocument/completion', $params)) {
-            return $own;
+        $merged = $own;
+        $backends = [];
+        if ($this->proxyReady()) {
+            $backends[] = [$this->proxy, 5.0];
         }
-        $response = $this->proxy->waitFor($id, 5.0);
-        $foreign = $response['result'] ?? [];
-        if (is_array($foreign) && isset($foreign['items'])) {
-            $foreign = $foreign['items'];
+        if ($this->phpBackendReady()) {
+            $backends[] = [$this->phpBackend, 2.0];
         }
-        if (!is_array($foreign)) {
-            return $own;
+        foreach ($backends as [$backend, $timeout]) {
+            $id = $this->nextInternalId();
+            if (!$backend->requestInternal($id, 'textDocument/completion', $params)) {
+                continue;
+            }
+            $response = $backend->waitFor($id, $timeout);
+            $foreign = $response['result'] ?? [];
+            if (is_array($foreign) && isset($foreign['items'])) {
+                $foreign = $foreign['items'];
+            }
+            if (!is_array($foreign)) {
+                continue;
+            }
+            $merged = $this->mergeCompletions($merged, $foreign);
+            if (count($merged) >= 400) {
+                break;
+            }
         }
 
-        return $this->mergeCompletions($own, $foreign);
+        return $merged;
     }
 
     private function completionOwn(array $params): array
@@ -2165,7 +2292,7 @@ final class Server
         $languageId = $this->documentLanguages[$uri] ?? 'php';
         $own = $text === null ? [] : $this->diagnostics($text, $path, $languageId);
         $this->ownDiagnostics[$uri] = $own;
-        $foreign = $this->proxyReady() ? $this->proxy->diagnostics($uri) : [];
+        $foreign = $this->foreignDiagnostics($uri);
         $this->publishMergedDiagnostics($out, $uri, $own, $foreign);
     }
 

@@ -25,6 +25,9 @@ final class Proxy
 
     private ?string $project;
 
+    /** @var list<string>|null explicit server command, overriding phpactor discovery */
+    private ?array $command;
+
     /** @var resource|null */
     private $process = null;
 
@@ -55,11 +58,13 @@ final class Proxy
     /**
      * @param callable(array):void $sendToClient
      * @param callable(string, array):void $onForeignDiagnostics
+     * @param list<string>|null $command run this server command instead of phpactor
      */
-    public function __construct(callable $sendToClient, callable $onForeignDiagnostics, ?string $project = null)
+    public function __construct(callable $sendToClient, callable $onForeignDiagnostics, ?string $project = null, ?array $command = null)
     {
         $this->sendToClient = $sendToClient;
         $this->onForeignDiagnostics = $onForeignDiagnostics;
+        $this->command = $command === [] ? null : $command;
 
         if ($project !== null && $project !== '') {
             $trimmed = rtrim($project, '/\\');
@@ -146,9 +151,13 @@ final class Proxy
         $this->closeProcess(0.0);
         $this->resetSessionState();
 
-        $binary = self::findBinary($this->project);
-        if ($binary === null) {
-            return false;
+        $command = $this->command;
+        if ($command === null) {
+            $binary = self::findBinary($this->project);
+            if ($binary === null) {
+                return false;
+            }
+            $command = [PHP_BINARY, $binary, 'language-server'];
         }
 
         $cwd = null;
@@ -165,7 +174,7 @@ final class Proxy
             2 => ['file', '/dev/null', 'w'],
         ];
         $pipes = [];
-        $process = @proc_open([PHP_BINARY, $binary, 'language-server'], $descriptors, $pipes, $cwd);
+        $process = @proc_open($command, $descriptors, $pipes, $cwd);
         if (!is_resource($process)
             || !isset($pipes[0], $pipes[1])
             || !is_resource($pipes[0])
