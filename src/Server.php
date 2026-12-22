@@ -195,7 +195,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.7'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.4.8'],
                 ]);
 
                 return;
@@ -673,6 +673,17 @@ final class Server
             }
         }
 
+        if (($this->documentLanguages[$uri] ?? '') === 'Blade' && preg_match('/\$([A-Za-z0-9_]*)$/', $before, $match)) {
+            return $this->bladeVariableItems($match[1], $line, $character);
+        }
+
+        if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::factory\(\)->([A-Za-z0-9_]*)$/', $before, $match)) {
+            $factory = $this->symbols?->factoryFor($match[1]);
+            if ($factory !== null) {
+                return $this->factoryItems($factory, $match[2]);
+            }
+        }
+
         if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]*)$/', $before, $match)) {
             $enum = $this->enumFor($match[1]);
             if ($enum !== null) {
@@ -942,6 +953,65 @@ final class Server
             2,
             static fn (string $label): string => $abilities[$label] ?? 'policy'
         );
+    }
+
+    private function bladeVariableItems(string $prefix, int $line, int $character): array
+    {
+        $variables = [
+            'loop' => 'The @foreach loop variable',
+            'errors' => 'Validation error bag',
+            'message' => 'Session status message',
+            'component' => 'Current component data',
+            'slot' => 'Component slot',
+            'attributes' => 'Component attributes',
+            '__env' => 'The view environment',
+        ];
+        $lower = strtolower($prefix);
+        $start = max(0, $character - strlen($prefix) - 1);
+        $items = [];
+        foreach ($variables as $name => $doc) {
+            if ($lower !== '' && !str_starts_with(strtolower($name), $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => '$' . $name,
+                'kind' => 6,
+                'detail' => $doc,
+                'documentation' => ['kind' => 'markdown', 'value' => "**\${$name}**\n\n{$doc}"],
+                'textEdit' => [
+                    'range' => [
+                        'start' => ['line' => $line, 'character' => $start],
+                        'end' => ['line' => $line, 'character' => $character],
+                    ],
+                    'newText' => '$' . $name,
+                ],
+                'sortText' => $name,
+            ];
+        }
+
+        return $items;
+    }
+
+    private function factoryItems(array $factory, string $prefix): array
+    {
+        $lower = strtolower($prefix);
+        $items = [];
+        foreach ($factory['methods'] ?? [] as $method) {
+            if ($lower !== '' && !str_contains(strtolower($method['name']), $lower)) {
+                continue;
+            }
+            $items[] = [
+                'label' => $method['name'],
+                'kind' => 2,
+                'detail' => $method['signature'],
+                'documentation' => ['kind' => 'markdown', 'value' => $this->markdown($method)],
+                'insertText' => $method['name'],
+                'sortText' => (str_starts_with(strtolower($method['name']), $lower) ? '0-' : '1-') . $method['name'],
+            ];
+        }
+        usort($items, static fn (array $a, array $b): int => $a['sortText'] <=> $b['sortText']);
+
+        return array_slice($items, 0, self::MAX_ITEMS);
     }
 
     private function controllerMethodItems(string $class, string $prefix): array
@@ -1526,6 +1596,20 @@ final class Server
             return null;
         }
 
+        if (preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::factory\(\)->([A-Za-z0-9_]+)/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                if (!$this->inRange($character, $match[2][1], strlen($match[2][0]))) {
+                    continue;
+                }
+                $factory = $this->symbols->factoryFor($match[1][0]);
+                foreach ($factory['methods'] ?? [] as $method) {
+                    if ($method['name'] === $match[2][0] && !empty($method['file'])) {
+                        return $this->location((string) $method['file'], (int) ($method['line'] ?? 1));
+                    }
+                }
+            }
+        }
+
         if (preg_match_all('/\b(config|view|route)\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
             foreach ($matches as $match) {
                 if (!$this->inRange($character, $match[2][1], strlen($match[2][0]))) {
@@ -1666,12 +1750,12 @@ final class Server
             'method' => 'textDocument/publishDiagnostics',
             'params' => [
                 'uri' => $uri,
-                'diagnostics' => $text === null ? [] : $this->diagnostics($text),
+                'diagnostics' => $text === null ? [] : $this->diagnostics($text, rawurldecode((string) parse_url($uri, PHP_URL_PATH))),
             ],
         ]);
     }
 
-    private function diagnostics(string $text): array
+    private function diagnostics(string $text, string $path): array
     {
         if ($this->symbols === null) {
             return [];
@@ -1735,6 +1819,10 @@ final class Server
                         $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($match[1][0]), sprintf('Route "%s" not found', $match[1][0]), 'laravel.unknown_route', 2);
                     }
                 }
+            }
+
+            if (str_contains($line, 'env(') && !str_contains($path, '/config/') && preg_match('/\benv\(/', $line, $match, PREG_OFFSET_CAPTURE)) {
+                $diagnostics[] = $this->diagnostic($lineNo, $match[0][1], 4, 'env() should only be used inside config files', 'laravel.env_outside_config', 2);
             }
 
             if (preg_match_all('/\b(?:__|trans|trans_choice|@lang)\(\s*\'([^\']+)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {

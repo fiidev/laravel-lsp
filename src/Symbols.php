@@ -227,6 +227,33 @@ final class Symbols
     /**
      * @return array<string, array<string, mixed>>
      */
+    public function factories(): array
+    {
+        return $this->section('factories');
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function factoryFor(string $class): ?array
+    {
+        $class = ltrim($class, '\\');
+        $factories = $this->section('factories');
+        if (isset($factories[$class])) {
+            return $factories[$class];
+        }
+        foreach ($factories as $model => $factory) {
+            if (self::short($model) === $class) {
+                return $factory;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
     public function enums(): array
     {
         return $this->section('enums');

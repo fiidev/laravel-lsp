@@ -103,7 +103,7 @@ function flattenTranslations(array $values, string $prefix = ''): array
     return $flat;
 }
 
-$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => [], 'enums' => []];
+$out = ['project' => $project, 'models' => [], 'controllers' => [], 'facades' => [], 'routes' => [], 'endpoints' => [], 'config' => [], 'views' => [], 'env' => [], 'requests' => [], 'formRequests' => [], 'translations' => [], 'policies' => [], 'enums' => [], 'factories' => []];
 
 $modelDir = $project . '/app/Models';
 $lint = static function (string $file): bool {
@@ -556,6 +556,51 @@ foreach (glob($policyDir . '/*.php') ?: [] as $file) {
         $entry['methods'][] = methodInfo($method);
     }
     $out['policies'][$class] = $entry;
+}
+
+// Factories and their states, by the model they build.
+$factoryDir = $project . '/database/factories';
+if (is_dir($factoryDir)) {
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($factoryDir, FilesystemIterator::SKIP_DOTS));
+    foreach ($iterator as $file) {
+        if (!$file->isFile() || !str_ends_with($file->getFilename(), '.php') || !$lint($file->getPathname())) {
+            continue;
+        }
+        $relative = substr($file->getPathname(), strlen($factoryDir) + 1);
+        $class = 'Database\\Factories\\' . str_replace(['/', '.php'], ['\\', ''], $relative);
+        if (!class_exists($class)) {
+            continue;
+        }
+        $ref = new ReflectionClass($class);
+        if ($ref->isAbstract()) {
+            continue;
+        }
+        $model = null;
+        try {
+            $instance = $ref->newInstance();
+            if (method_exists($instance, 'modelName')) {
+                $model = $instance->modelName();
+            }
+        } catch (Throwable) {
+        }
+        if (!is_string($model) || $model === '') {
+            $guess = 'App\\Models\\' . (string) preg_replace('/Factory$/', '', $ref->getShortName());
+            if (class_exists($guess)) {
+                $model = $guess;
+            }
+        }
+        if ($model === null) {
+            continue;
+        }
+        $methods = [];
+        foreach ($ref->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+            if ($method->isConstructor() || $method->getDeclaringClass()->getName() !== $class) {
+                continue;
+            }
+            $methods[] = methodInfo($method);
+        }
+        $out['factories'][$model] = ['class' => $class, 'file' => $ref->getFileName(), 'methods' => $methods];
+    }
 }
 
 // Enums, from app/Enums and from every enum cast.

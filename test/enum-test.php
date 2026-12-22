@@ -43,6 +43,15 @@ file_put_contents($symbolsFile, json_encode([
             ],
         ],
     ],
+    'factories' => [
+        'App\\Models\\User' => [
+            'class' => 'Database\\Factories\\UserFactory',
+            'file' => null,
+            'methods' => [
+                ['name' => 'admin', 'signature' => 'admin(): static', 'declaring' => 'Database\\Factories\\UserFactory', 'summary' => 'Admin state', 'file' => null, 'line' => null],
+            ],
+        ],
+    ],
 ]));
 
 $process = proc_open([PHP_BINARY, __DIR__ . '/../bin/laravel-lsp', '--symbols=' . $symbolsFile], [
@@ -61,7 +70,7 @@ $send(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize', 'params' => [
 ]]);
 $read();
 
-$text = "<?php\nuse App\\Models\\User;\n/** @var User \$user */\n\$user->status->A\n\$user->status->Active\n\\App\\Enums\\Status::A\nUser::where('status', 'a\n";
+$text = "<?php\nuse App\\Models\\User;\n/** @var User \$user */\n\$user->status->A\n\$user->status->Active\n\\App\\Enums\\Status::A\nUser::where('status', 'a\nUser::factory()->ad\n";
 $uri = 'file:///tmp/fake/test.php';
 $send(['jsonrpc' => '2.0', 'method' => 'textDocument/didOpen', 'params' => [
     'textDocument' => ['uri' => $uri, 'languageId' => 'php', 'version' => 1, 'text' => $text],
@@ -115,10 +124,23 @@ while (($message = $read()) !== null) {
     }
 }
 
+$factoryStates = [];
+$send(['jsonrpc' => '2.0', 'id' => 6, 'method' => 'textDocument/completion', 'params' => [
+    'textDocument' => ['uri' => $uri],
+    'position' => ['line' => 7, 'character' => 19],
+]]);
+while (($message = $read()) !== null) {
+    if (($message['id'] ?? null) === 6) {
+        $factoryStates = array_column($message['result'] ?? [], 'label');
+        break;
+    }
+}
+
 echo 'enum completion -> ', implode(', ', $completion), "\n";
 echo 'enum hover      -> ', $hover ?? 'null', "\n";
 echo 'enum class      -> ', implode(', ', $enumClass), "\n";
 echo 'enum value      -> ', implode(', ', $enumValue), "\n";
+echo 'factory state   -> ', implode(', ', $factoryStates), "\n";
 
 $send(['jsonrpc' => '2.0', 'id' => 9, 'method' => 'shutdown']);
 $read();
@@ -129,6 +151,7 @@ proc_terminate($process);
 $ok = $completion === ['Active', 'Banned']
     && is_string($hover) && str_contains($hover, 'App\\Enums\\Status::Active')
     && $enumClass === ['Active', 'Banned']
-    && $enumValue === ['active'];
+    && $enumValue === ['active']
+    && $factoryStates === ['admin'];
 echo $ok ? "all good\n" : "failed\n";
 exit($ok ? 0 : 1);
