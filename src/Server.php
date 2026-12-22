@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.6.4';
+    public const VERSION = '0.6.5';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -1597,11 +1597,19 @@ final class Server
         $filtered = array_values(array_filter($methods, static function (array $method) use ($lower): bool {
             return $lower === '' || str_contains(strtolower($method['name']), $lower);
         }));
-        usort($filtered, static function (array $a, array $b) use ($lower): int {
+        $common = array_flip([
+            'query', 'where', 'whereIn', 'whereNotIn', 'orWhere', 'with', 'find', 'findOrFail',
+            'first', 'firstOrFail', 'all', 'get', 'create', 'make', 'updateOrCreate', 'firstOrCreate',
+            'paginate', 'orderBy', 'latest', 'oldest', 'pluck', 'count', 'exists', 'update', 'delete',
+            'save', 'refresh', 'load',
+        ]);
+        usort($filtered, static function (array $a, array $b) use ($lower, $common): int {
             $aStart = str_starts_with(strtolower($a['name']), $lower) ? 0 : 1;
             $bStart = str_starts_with(strtolower($b['name']), $lower) ? 0 : 1;
+            $aCommon = $common[$a['name']] ?? PHP_INT_MAX;
+            $bCommon = $common[$b['name']] ?? PHP_INT_MAX;
 
-            return [$aStart, strtolower($a['name'])] <=> [$bStart, strtolower($b['name'])];
+            return [$aStart, $aCommon, strtolower($a['name'])] <=> [$bStart, $bCommon, strtolower($b['name'])];
         });
 
         $items = [];
