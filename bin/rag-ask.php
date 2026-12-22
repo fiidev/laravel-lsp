@@ -157,7 +157,14 @@ $validate = function (string $answer) use ($symbols, $file): array {
         if ($code === '' || !str_contains($code, '<?php') && !str_contains($code, 'function ') && !str_contains($code, '::')) {
             continue;
         }
-        $wrapped = str_contains($code, '<?php') ? $code : "<?php\n" . $code;
+        if (str_contains($code, '<?php')) {
+            $wrapped = $code;
+        } elseif (preg_match('/^\s*(?:public|protected|private|static|final|abstract|function|#\[)/m', $code)) {
+            // A bare method/property snippet is only valid inside a class.
+            $wrapped = "<?php\nclass __Snippet {\n" . $code . "\n}";
+        } else {
+            $wrapped = "<?php\n" . $code;
+        }
         try {
             token_get_all($wrapped, TOKEN_PARSE);
         } catch (\Throwable $error) {
@@ -228,6 +235,22 @@ while ($problems !== [] && $attempts <= $retries) {
     $retryPrompt = $user . "\n\nYour previous answer had these problems:\n- " . implode("\n- ", $problems)
         . "\n\nFix them. Return only the changed method or snippet, never the whole file. "
         . "If a requested column, method or class does not exist, say so plainly and do not invent it.";
+    $forbiddenColumns = [];
+    $forbiddenMethods = [];
+    foreach ($problems as $problem) {
+        if (preg_match("/column '([^']+)'/", $problem, $cm)) {
+            $forbiddenColumns[] = $cm[1];
+        }
+        if (preg_match('/undefined ([A-Za-z0-9_\\\\]+)::([A-Za-z0-9_]+)/', $problem, $mm)) {
+            $forbiddenMethods[] = $mm[1] . '::' . $mm[2];
+        }
+    }
+    if ($forbiddenColumns !== []) {
+        $retryPrompt .= "\nDo NOT use these columns, they do not exist: " . implode(', ', array_unique($forbiddenColumns)) . '.';
+    }
+    if ($forbiddenMethods !== []) {
+        $retryPrompt .= "\nDo NOT call these methods, they do not exist: " . implode(', ', array_unique($forbiddenMethods)) . '.';
+    }
     $retry = $ask($retryPrompt);
     if ($retry === null) {
         break;
@@ -243,4 +266,11 @@ fwrite(STDERR, sprintf(
     $attempts,
     $problems === [] ? 'clean' : count($problems) . ' remaining issue(s)'
 ));
+if ($problems !== []) {
+    echo "⚠ Validation found " . count($problems) . " issue(s) in this suggestion:\n";
+    foreach ($problems as $problem) {
+        echo "  - {$problem}\n";
+    }
+    echo "Review before using.\n\n";
+}
 echo $answer['content'], "\n";
