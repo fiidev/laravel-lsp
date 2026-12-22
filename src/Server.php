@@ -6,6 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
+    public const VERSION = '0.6.0';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -109,17 +110,19 @@ final class Server
     private array $documents = [];
     /** @var array<string, string> uri => languageId */
     private array $documentLanguages = [];
+    /** @var array<string, list<array<string, mixed>>> our latest diagnostics per uri */
+    private array $ownDiagnostics = [];
     private bool $shutdown = false;
     /** @var resource|null */
     private $clientOut = null;
-    /** @var resource|null */
-    private $phpactorProcess = null;
-    /** @var resource|null */
-    private $phpactorIn = null;
-    /** @var resource|null */
-    private $phpactorOut = null;
-    private int $phpactorNextId = 900000;
-    private bool $phpactorReady = false;
+    private ?Proxy $proxy = null;
+    /** @var array<string, mixed>|null */
+    private ?array $initializeParams = null;
+    private ?Inspections $inspections = null;
+    private ?Eloquent $eloquent = null;
+    private ?Blade $blade = null;
+    private ?References $references = null;
+    private int $proxyInternalId = 900000;
 
     public function __construct(?string $project = null, ?string $symbolsFile = null)
     {
@@ -137,19 +140,32 @@ final class Server
     public function run($in, $out): void
     {
         $this->clientOut = $out;
+        if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
+            pcntl_async_signals(true);
+            $stop = function (): void {
+                $this->stopProxy();
+                exit(0);
+            };
+            foreach ([SIGTERM, SIGINT, SIGHUP] as $signal) {
+                @pcntl_signal($signal, $stop);
+            }
+        }
         while (true) {
             $read = [$in];
-            if ($this->phpactorReady && is_resource($this->phpactorOut)) {
-                $read[] = $this->phpactorOut;
+            $proxyStream = $this->proxy?->stream();
+            if ($this->proxy !== null && $this->proxy->isReady() && is_resource($proxyStream)) {
+                $read[] = $proxyStream;
             }
             $write = $except = null;
             if (@stream_select($read, $write, $except, 1) < 1) {
+                $this->proxy?->drain();
                 continue;
             }
             foreach ($read as $stream) {
                 if ($stream === $in) {
                     $message = Protocol::read($in);
                     if ($message === null) {
+                        $this->stopProxy();
                         return;
                     }
                     $this->handle($message, $out);
@@ -158,10 +174,7 @@ final class Server
                     }
                     continue;
                 }
-                $message = Protocol::read($this->phpactorOut);
-                if ($message !== null) {
-                    $this->handlePhpactorMessage($message);
-                }
+                $this->proxy?->drain();
             }
         }
     }
@@ -175,31 +188,40 @@ final class Server
         $id = $message['id'] ?? null;
         $params = is_array($message['params'] ?? null) ? $message['params'] : [];
 
-        if ($method === null) {
+        if (!is_string($method)) {
             return;
         }
 
+        try {
+            $this->dispatch($method, $id, $params, $out);
+        } catch (\Throwable $error) {
+            $this->log(sprintf('handler %s failed: %s', $method, $error->getMessage()));
+            if ($id !== null) {
+                $this->respond($out, $id, null);
+            }
+        }
+    }
+
+    /**
+     * @param resource $out
+     */
+    private function dispatch(string $method, int|string|null $id, array $params, $out): void
+    {
         switch ($method) {
             case 'initialize':
                 $this->initialize($params);
-                $this->startProxy($params);
+                $this->initializeParams = $params;
                 $this->respond($out, $id, [
-                    'capabilities' => [
-                        'textDocumentSync' => 1,
-                        'completionProvider' => [
-                            'triggerCharacters' => [':', '>', '\\', '$', "'"],
-                            'resolveProvider' => false,
-                        ],
-                        'hoverProvider' => true,
-                        'definitionProvider' => true,
-                        'codeActionProvider' => true,
-                        'inlayHintProvider' => true,
-                    ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.5.1'],
+                    'capabilities' => $this->capabilities(),
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => self::VERSION],
                 ]);
 
                 return;
             case 'initialized':
+                if ($this->proxy === null && $this->initializeParams !== null) {
+                    $this->startProxy($this->initializeParams);
+                }
+
                 return;
             case 'shutdown':
                 $this->shutdown = true;
@@ -208,6 +230,10 @@ final class Server
 
                 return;
             case 'exit':
+                return;
+            case '$/cancelRequest':
+                $this->proxy?->notify('$/cancelRequest', $params);
+
                 return;
             case 'textDocument/didOpen':
                 $doc = $params['textDocument'] ?? [];
@@ -222,7 +248,7 @@ final class Server
             case 'textDocument/didChange':
                 $uri = $params['textDocument']['uri'] ?? null;
                 $changes = $params['contentChanges'] ?? [];
-                if ($uri !== null && is_array($changes) && isset($changes[0]['text'])) {
+                if (is_string($uri) && is_array($changes) && isset($changes[0]['text'])) {
                     $this->documents[$uri] = (string) $changes[0]['text'];
                     $this->publishDiagnostics($out, $uri);
                 }
@@ -231,17 +257,14 @@ final class Server
                 return;
             case 'textDocument/didSave':
                 $uri = (string) ($params['textDocument']['uri'] ?? '');
-                if ($this->project !== null && $this->isIndexedPath($uri)) {
-                    $this->symbols = new Symbols($this->ensureSymbols($this->project, true));
-                }
+                $this->refreshSymbols($uri);
                 $this->publishDiagnostics($out, $uri);
                 $this->forwardLifecycle('textDocument/didSave', $params);
 
                 return;
             case 'textDocument/didClose':
                 $uri = (string) ($params['textDocument']['uri'] ?? '');
-                unset($this->documents[$uri]);
-                unset($this->documentLanguages[$uri]);
+                unset($this->documents[$uri], $this->documentLanguages[$uri], $this->ownDiagnostics[$uri]);
                 Protocol::write($out, [
                     'jsonrpc' => '2.0',
                     'method' => 'textDocument/publishDiagnostics',
@@ -254,27 +277,160 @@ final class Server
                 $this->respond($out, $id, $this->completion($params));
 
                 return;
+            case 'completionItem/resolve':
+                $this->respond($out, $id, $this->resolveCompletionItem($params));
+
+                return;
             case 'textDocument/hover':
-                $this->respond($out, $id, $this->hover($params));
+                $this->answerOrForward($out, $id, $method, $params, fn (): ?array => $this->hover($params));
 
                 return;
             case 'textDocument/definition':
-                $this->respond($out, $id, $this->definition($params));
+                $this->answerOrForward($out, $id, $method, $params, fn (): ?array => $this->definition($params));
+
+                return;
+            case 'textDocument/signatureHelp':
+                $this->answerOrForward($out, $id, $method, $params, fn (): ?array => $this->signatureHelp($params));
 
                 return;
             case 'textDocument/codeAction':
-                $this->respond($out, $id, $this->codeActions($params));
+                $this->respond($out, $id, $this->mergedCodeActions($params));
 
                 return;
             case 'textDocument/inlayHint':
                 $this->respond($out, $id, $this->inlayHints($params));
 
                 return;
+            case 'textDocument/references':
+                $this->answerOrForward($out, $id, $method, $params, fn (): ?array => $this->laravelReferences($params));
+
+                return;
+            case 'textDocument/prepareRename':
+                $this->answerOrForward($out, $id, $method, $params, fn (): ?array => $this->laravelPrepareRename($params));
+
+                return;
+            case 'textDocument/rename':
+                $this->answerOrForward($out, $id, $method, $params, fn (): ?array => $this->laravelRename($params));
+
+                return;
+            case 'textDocument/documentHighlight':
+            case 'textDocument/documentSymbol':
+            case 'textDocument/typeDefinition':
+            case 'textDocument/implementation':
+            case 'textDocument/selectionRange':
+            case 'workspace/symbol':
+            case 'textDocument/formatting':
+            case 'textDocument/rangeFormatting':
+                $this->forwardOrNull($out, $id, $method, $params);
+
+                return;
             default:
                 if ($id !== null) {
-                    $this->respond($out, $id, null);
+                    $this->forwardOrNull($out, $id, $method, $params);
                 }
         }
+    }
+
+    private function capabilities(): array
+    {
+        return [
+            'textDocumentSync' => 1,
+            'completionProvider' => [
+                'triggerCharacters' => [':', '>', '\\', '$', "'", '@', '<', '/'],
+                'resolveProvider' => true,
+            ],
+            'hoverProvider' => true,
+            'signatureHelpProvider' => ['triggerCharacters' => ['(', ',', '@']],
+            'definitionProvider' => true,
+            'typeDefinitionProvider' => true,
+            'implementationProvider' => true,
+            'referencesProvider' => true,
+            'documentHighlightProvider' => true,
+            'documentSymbolProvider' => true,
+            'workspaceSymbolProvider' => true,
+            'codeActionProvider' => true,
+            'inlayHintProvider' => true,
+            'renameProvider' => ['prepareProvider' => true],
+            'selectionRangeProvider' => true,
+        ];
+    }
+
+    /**
+     * Answers with our own result when there is one; otherwise hands the
+     * request to phpactor so its response reaches the editor unchanged.
+     *
+     * @param resource $out
+     * @param callable(): mixed $own
+     */
+    private function answerOrForward($out, int|string|null $id, string $method, array $params, callable $own): void
+    {
+        $result = $own();
+        if ($result === null && $this->proxyReady() && $id !== null && $this->proxy->request($id, $method, $params)) {
+            return;
+        }
+        $this->respond($out, $id, $result);
+    }
+
+    /**
+     * @param resource $out
+     */
+    private function forwardOrNull($out, int|string|null $id, string $method, array $params): void
+    {
+        if ($this->proxyReady() && $id !== null && $this->proxy->request($id, $method, $params)) {
+            return;
+        }
+        $this->respond($out, $id, null);
+    }
+
+    private function proxyReady(): bool
+    {
+        return $this->proxy !== null && $this->proxy->isReady();
+    }
+
+    private function nextInternalId(): int
+    {
+        return $this->proxyInternalId++;
+    }
+
+    private function mergedCodeActions(array $params): array
+    {
+        $own = $this->codeActions($params);
+        if (!$this->proxyReady()) {
+            return $own;
+        }
+        $id = $this->nextInternalId();
+        if (!$this->proxy->requestInternal($id, 'textDocument/codeAction', $params)) {
+            return $own;
+        }
+        $response = $this->proxy->waitFor($id, 3.0);
+        $foreign = $response['result'] ?? [];
+        if (is_array($foreign) && isset($foreign['items'])) {
+            $foreign = $foreign['items'];
+        }
+        if (!is_array($foreign)) {
+            return $own;
+        }
+        foreach ($foreign as $action) {
+            if (is_array($action) && isset($action['title']) && is_string($action['title'])) {
+                $own[] = $action;
+            }
+        }
+
+        return $own;
+    }
+
+    private function resolveCompletionItem(array $item): array
+    {
+        if (!$this->proxyReady() || !array_key_exists('data', $item)) {
+            return $item;
+        }
+        $id = $this->nextInternalId();
+        if (!$this->proxy->requestInternal($id, 'completionItem/resolve', $item)) {
+            return $item;
+        }
+        $response = $this->proxy->waitFor($id, 3.0);
+
+        return is_array($response['result'] ?? null) ? $response['result'] : $item;
     }
 
     private function initialize(array $params): void
@@ -362,149 +518,182 @@ final class Server
     {
         $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
 
-        return str_contains($path, '/app/Models/')
+        return str_contains($path, '/app/')
             || str_contains($path, '/routes/')
             || str_contains($path, '/config/')
             || str_contains($path, '/resources/views/')
+            || str_contains($path, '/resources/lang/')
+            || str_contains($path, '/lang/')
+            || str_contains($path, '/database/factories/')
             || str_ends_with($path, '/composer.lock');
     }
 
     /* ----------------------------------------------------------------- proxy */
 
     /**
-     * Runs phpactor underneath this server and forwards the session to it,
-     * so Zed only needs one PHP language server.
+     * Starts phpactor underneath this server (lazily, after the editor's
+     * initialize reply) and wires its output back to the editor.
      */
     private function startProxy(array $initializeParams): void
     {
-        if (getenv('LARAVEL_LSP_PROXY') === '0') {
+        if ($this->project === null || !class_exists(Proxy::class) || getenv('LARAVEL_LSP_PROXY') === '0') {
             return;
         }
-        $path = getenv('LARAVEL_LSP_PHPACTOR') ?: null;
-        if ($path === null || $path === '') {
-            $candidates = glob((getenv('HOME') ?: '') . '/.local/share/zed/extensions/work/php/phpactor-*/phpactor.phar') ?: [];
-            $path = $candidates[0] ?? null;
+        $this->proxy = new Proxy(
+            function (array $message): void {
+                if (is_resource($this->clientOut)) {
+                    Protocol::write($this->clientOut, $message);
+                }
+            },
+            function (string $uri, array $diagnostics): void {
+                $this->publishMergedDiagnostics($this->clientOut, $uri, $this->ownDiagnostics[$uri] ?? [], $diagnostics);
+            },
+            $this->project
+        );
+        if (!$this->proxy->start($initializeParams)) {
+            $this->log('proxy: phpactor did not start');
         }
-        if ($path === null || !is_file($path)) {
-            return;
-        }
-
-        $process = proc_open([PHP_BINARY, $path, 'language-server'], [
-            0 => ['pipe', 'r'],
-            1 => ['pipe', 'w'],
-            2 => ['file', '/dev/null', 'w'],
-        ], $pipes);
-        if (!is_resource($process)) {
-            return;
-        }
-        $this->phpactorProcess = $process;
-        $this->phpactorIn = $pipes[0];
-        $this->phpactorOut = $pipes[1];
-
-        $params = $initializeParams;
-        if (($params['capabilities'] ?? null) === []) {
-            $params['capabilities'] = new \stdClass();
-        }
-        $id = $this->phpactorNextId++;
-        $this->sendToPhpactor(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'initialize', 'params' => $params]);
-        $this->readPhpactorUntil($id, 15.0);
-        $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => 'initialized', 'params' => new \stdClass()]);
-        $this->phpactorReady = true;
     }
 
     private function stopProxy(): void
     {
-        if (!$this->phpactorReady) {
-            return;
-        }
-        $id = $this->phpactorNextId++;
-        $this->sendToPhpactor(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'shutdown']);
-        $this->readPhpactorUntil($id, 3.0);
-        $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => 'exit']);
-        $this->phpactorReady = false;
-        if (is_resource($this->phpactorProcess)) {
-            proc_terminate($this->phpactorProcess);
+        if ($this->proxy !== null) {
+            $this->proxy->stop();
+            $this->proxy = null;
         }
     }
 
     private function forwardLifecycle(string $method, array $params): void
     {
-        if (!$this->phpactorReady) {
+        if ($this->proxyReady()) {
+            $this->proxy->notify($method, $params);
+        }
+    }
+
+    private function refreshSymbols(string $uri): void
+    {
+        if ($this->project === null || !$this->isIndexedPath($uri)) {
             return;
         }
-        $this->sendToPhpactor(['jsonrpc' => '2.0', 'method' => $method, 'params' => $params]);
+        $this->symbols = new Symbols($this->ensureSymbols($this->project, true));
+        $this->inspections = null;
+        $this->eloquent = null;
+        $this->blade = null;
+        $this->references = null;
     }
 
-    private function sendToPhpactor(array $message): void
+    private function references(): ?References
     {
-        if (is_resource($this->phpactorIn)) {
-            Protocol::write($this->phpactorIn, $message);
+        if ($this->symbols === null || !class_exists(References::class)) {
+            return null;
+        }
+
+        return $this->references ??= new References($this->symbols, $this->project);
+    }
+
+    private function laravelReferences(array $params): ?array
+    {
+        $references = $this->references();
+        if ($references === null) {
+            return null;
+        }
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $line = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $include = (bool) ($params['context']['includeDeclaration'] ?? true);
+
+        return $references->references($uri, $text, $path, $line, $character, $include);
+    }
+
+    private function laravelPrepareRename(array $params): ?array
+    {
+        $references = $this->references();
+        if ($references === null) {
+            return null;
+        }
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $line = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+
+        return $references->prepareRename($uri, $text, $path, $line, $character);
+    }
+
+    private function laravelRename(array $params): ?array
+    {
+        $references = $this->references();
+        if ($references === null) {
+            return null;
+        }
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $line = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $newName = (string) ($params['newName'] ?? '');
+
+        return $references->rename($uri, $text, $path, $line, $character, $newName);
+    }
+
+    private function inspections(): ?Inspections
+    {
+        if ($this->symbols === null || !class_exists(Inspections::class)) {
+            return null;
+        }
+
+        return $this->inspections ??= new Inspections($this->symbols, $this->project);
+    }
+
+    private function eloquent(): ?Eloquent
+    {
+        if ($this->symbols === null || !class_exists(Eloquent::class)) {
+            return null;
+        }
+
+        return $this->eloquent ??= new Eloquent($this->symbols, $this->project);
+    }
+
+    private function blade(): ?Blade
+    {
+        if ($this->symbols === null || !class_exists(Blade::class)) {
+            return null;
+        }
+
+        return $this->blade ??= new Blade($this->symbols, $this->project, $this->eloquent());
+    }
+
+    private function signatureHelp(array $params): ?array
+    {
+        if ($this->symbols === null || !class_exists(SignatureHelp::class)) {
+            return null;
+        }
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $line = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $helper = new SignatureHelp($this->symbols, $this->project);
+
+        return $helper->help($text, $path, $line, $character);
+    }
+
+    private function log(string $message): void
+    {
+        $debug = getenv('LARAVEL_LSP_DEBUG');
+        if ($debug !== false && $debug !== '' && $debug !== '0') {
+            @fwrite(STDERR, sprintf("[laravel-lsp] %s\n", $message));
         }
     }
 
-    private function readFromPhpactor(float $timeout): ?array
+    private function isBladeUri(string $uri): bool
     {
-        if (!is_resource($this->phpactorOut)) {
-            return null;
-        }
-        $read = [$this->phpactorOut];
-        $write = $except = null;
-        $seconds = (int) $timeout;
-        $micros = (int) (($timeout - $seconds) * 1_000_000);
-        if (@stream_select($read, $write, $except, $seconds, $micros) < 1) {
-            return null;
-        }
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
 
-        return Protocol::read($this->phpactorOut);
-    }
-
-    private function readPhpactorUntil(int $id, float $timeout): ?array
-    {
-        $deadline = microtime(true) + $timeout;
-        while (microtime(true) < $deadline) {
-            $message = $this->readFromPhpactor(max(0.05, $deadline - microtime(true)));
-            if ($message === null) {
-                continue;
-            }
-            if ($this->handlePhpactorMessage($message) === $id) {
-                return $message;
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * Answers phpactor's own requests and relays its notifications.
-     *
-     * @return int|null the response id, when the message is a response
-     */
-    private function handlePhpactorMessage(array $message): ?int
-    {
-        $method = $message['method'] ?? null;
-        $id = $message['id'] ?? null;
-
-        if ($method !== null && $id !== null) {
-            $this->sendToPhpactor([
-                'jsonrpc' => '2.0',
-                'id' => $id,
-                'result' => $method === 'workspace/configuration' ? [] : null,
-            ]);
-
-            return null;
-        }
-        if ($method === 'textDocument/publishDiagnostics') {
-            if (is_resource($this->clientOut)) {
-                Protocol::write($this->clientOut, $message);
-            }
-
-            return null;
-        }
-        if ($method !== null) {
-            return null;
-        }
-
-        return is_int($id) ? $id : null;
+        return ($this->documentLanguages[$uri] ?? '') === 'Blade'
+            || str_ends_with($path, '.blade.php');
     }
 
     private function mergeCompletions(array $own, array $foreign): array
@@ -537,16 +726,29 @@ final class Server
     private function completion(array $params): array
     {
         $own = $this->completionOwn($params);
-        if (!$this->phpactorReady) {
+        if (!$this->proxyReady()) {
             return $own;
         }
-        // Inside quoted strings our list is authoritative; phpactor only adds noise.
+        // Inside quoted strings or Blade contexts our list is authoritative.
         if ($own !== [] && isset($own[0]['textEdit'])) {
             return $own;
         }
-        $id = $this->phpactorNextId++;
-        $this->sendToPhpactor(['jsonrpc' => '2.0', 'id' => $id, 'method' => 'textDocument/completion', 'params' => $params]);
-        $response = $this->readPhpactorUntil($id, 5.0);
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        if ($own !== [] && $this->isBladeUri($uri) && $this->symbols !== null) {
+            return $own;
+        }
+        // Inside a quoted Laravel string phpactor only adds noise.
+        $line = (int) ($params['position']['line'] ?? 0);
+        $character = (int) ($params['position']['character'] ?? 0);
+        $before = $this->textBefore($uri, $line, $character);
+        if ($before !== null && $this->insideQuotedString($before)) {
+            return $own;
+        }
+        $id = $this->nextInternalId();
+        if (!$this->proxy->requestInternal($id, 'textDocument/completion', $params)) {
+            return $own;
+        }
+        $response = $this->proxy->waitFor($id, 5.0);
         $foreign = $response['result'] ?? [];
         if (is_array($foreign) && isset($foreign['items'])) {
             $foreign = $foreign['items'];
@@ -568,6 +770,17 @@ final class Server
             return [];
         }
         $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+
+        if ($this->isBladeUri($uri)) {
+            $blade = $this->blade();
+            if ($blade !== null) {
+                $items = $blade->complete($text, $line, $character, $path);
+                if ($items !== null) {
+                    return $items;
+                }
+            }
+        }
 
         if (preg_match('/\buse\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)$/', $before, $match)) {
             $items = $this->namespaceItems($match[1], $line, $character);
@@ -663,6 +876,17 @@ final class Server
             );
         }
 
+        $eloquent = $this->eloquent();
+        if ($eloquent !== null) {
+            $chain = $eloquent->chainAt($text, $line, $character, $path);
+            if ($chain !== null) {
+                $items = $this->chainItems($chain, $line, $character);
+                if ($items !== []) {
+                    return $items;
+                }
+            }
+        }
+
         if (preg_match('/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]*)$/', $before, $match)) {
             $state = $this->resolveVariable($text, $match[1]);
             if (in_array($state['kind'], ['collection', 'paginator'], true)) {
@@ -696,6 +920,65 @@ final class Server
         }
 
         return [];
+    }
+
+    /**
+     * Completion items for the receiver state returned by Eloquent::chainAt().
+     *
+     * @param array{state:array{kind:string,class:string},prefix:string,start:int,static:bool,methods:bool} $chain
+     * @return list<array<string, mixed>>
+     */
+    private function chainItems(array $chain, int $line, int $character): array
+    {
+        $state = $chain['state'] ?? ['kind' => 'unknown', 'class' => ''];
+        $kind = (string) ($state['kind'] ?? 'unknown');
+        $class = (string) ($state['class'] ?? '');
+        $prefix = (string) ($chain['prefix'] ?? '');
+        $static = (bool) ($chain['static'] ?? false);
+        $methods = (bool) ($chain['methods'] ?? true);
+        $items = [];
+        if ($kind === 'enum') {
+            if (!$methods) {
+                $enum = $this->enumFor($class);
+                if ($enum !== null) {
+                    $items = $this->enumItems($enum, $prefix, $line, $character);
+                }
+            } elseif ($class !== '') {
+                $items = $this->memberItems($class, $prefix);
+            }
+        } elseif ($kind === 'collection' || $kind === 'paginator') {
+            $items = $this->collectionItems($prefix);
+        } elseif ($kind === 'request') {
+            $form = null;
+            if ($class !== '') {
+                $forms = $this->symbols?->formRequests() ?? [];
+                $form = $forms[$class] ?? $forms['\\' . ltrim($class, '\\')] ?? null;
+                if ($form === null) {
+                    foreach ($forms as $key => $candidate) {
+                        if (ltrim((string) $key, '\\') === ltrim($class, '\\')) {
+                            $form = $candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            $fields = is_array($form) ? ($form['fields'] ?? []) : [];
+            $rules = is_array($form) ? ($form['rules'] ?? []) : [];
+            if ($fields !== []) {
+                $items = $this->quotedItems(
+                    $fields,
+                    $prefix,
+                    $line,
+                    $character,
+                    5,
+                    static fn (string $field): string => (string) ($rules[$field] ?? 'request field')
+                );
+            }
+        } elseif ($class !== '') {
+            $items = $static ? $this->items($class, $prefix) : $this->memberItems($class, $prefix);
+        }
+
+        return $items;
     }
 
     private function namespaceItems(string $prefix, int $line, int $character): array
@@ -1326,6 +1609,14 @@ final class Server
         if ($this->symbols === null) {
             return null;
         }
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+
+        if ($this->isBladeUri($uri) && ($blade = $this->blade()) !== null) {
+            $result = $blade->hover($text, $lineNo, $character, $path);
+            if ($result !== null) {
+                return $result;
+            }
+        }
 
         foreach (['/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::([A-Za-z0-9_]+)/', '/\$([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z0-9_]+)/'] as $pattern) {
             if (!preg_match_all($pattern, $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
@@ -1350,6 +1641,17 @@ final class Server
                             'end' => ['line' => $lineNo, 'character' => $end],
                         ],
                     ];
+                }
+            }
+        }
+
+        $eloquent = $this->eloquent();
+        if ($eloquent !== null) {
+            $member = $eloquent->memberAt($text, $lineNo, $character, $path);
+            if ($member !== null) {
+                $result = $this->memberHover($member, $text);
+                if ($result !== null) {
+                    return $result;
                 }
             }
         }
@@ -1622,6 +1924,13 @@ final class Server
             return null;
         }
 
+        if ($this->isBladeUri($uri) && ($blade = $this->blade()) !== null) {
+            $result = $blade->definition($text, $lineNo, $character, $path);
+            if ($result !== null) {
+                return $result;
+            }
+        }
+
         if (preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::factory\(\)->([A-Za-z0-9_]+)/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
             foreach ($matches as $match) {
                 if (!$this->inRange($character, $match[2][1], strlen($match[2][0]))) {
@@ -1727,6 +2036,32 @@ final class Server
             }
         }
 
+        $eloquent = $this->eloquent();
+        if ($eloquent !== null) {
+            $member = $eloquent->memberAt($text, $lineNo, $character, $path);
+            if ($member !== null) {
+                $state = $member['state'] ?? [];
+                $class = (string) ($state['class'] ?? '');
+                $name = (string) ($member['name'] ?? '');
+                if ($class !== '' && $name !== '') {
+                    $relation = $this->symbols->relationsFor($class)[$name] ?? null;
+                    if ($relation !== null && !empty($relation['file'])) {
+                        return $this->location((string) $relation['file'], (int) ($relation['line'] ?? 1));
+                    }
+                    $info = $this->methodByName($class, $name);
+                    if ($info !== null && !empty($info['file'])) {
+                        return $this->location((string) $info['file'], (int) ($info['line'] ?? 1));
+                    }
+                    if (($state['kind'] ?? '') === 'enum') {
+                        $enum = $this->enumFor($class) ?? ($this->symbols->enums()[$class] ?? null);
+                        if ($enum !== null && !empty($enum['file'])) {
+                            return $this->location((string) $enum['file'], (int) ($enum['line'] ?? 1));
+                        }
+                    }
+                }
+            }
+        }
+
         $declared = $this->declaredMethodAt($line, $character);
         if ($declared !== null) {
             $class = $this->classFromFile($path);
@@ -1763,6 +2098,30 @@ final class Server
         return $character >= $start && $character <= $start + $length;
     }
 
+    private function insideQuotedString(string $before): bool
+    {
+        $quote = null;
+        $length = strlen($before);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $before[$i];
+            if ($quote !== null) {
+                if ($ch === '\\') {
+                    $i++;
+                } elseif ($ch === $quote) {
+                    $quote = null;
+                } elseif ($ch === "\n" || $ch === "\r") {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($ch === '\'' || $ch === '"') {
+                $quote = $ch;
+            }
+        }
+
+        return $quote !== null;
+    }
+
     /* ------------------------------------------------------------- diagnostics */
 
     /**
@@ -1771,17 +2130,68 @@ final class Server
     private function publishDiagnostics($out, string $uri): void
     {
         $text = $this->documents[$uri] ?? null;
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $languageId = $this->documentLanguages[$uri] ?? 'php';
+        $own = $text === null ? [] : $this->diagnostics($text, $path, $languageId);
+        $this->ownDiagnostics[$uri] = $own;
+        $foreign = $this->proxyReady() ? $this->proxy->diagnostics($uri) : [];
+        $this->publishMergedDiagnostics($out, $uri, $own, $foreign);
+    }
+
+    /**
+     * Single publishDiagnostics stream for our own checks plus phpactor's,
+     * deduplicated, so neither side overwrites the other.
+     *
+     * @param resource $out
+     * @param list<array<string, mixed>> $own
+     * @param list<array<string, mixed>> $foreign
+     */
+    private function publishMergedDiagnostics($out, string $uri, array $own, array $foreign): void
+    {
+        if (!is_resource($out)) {
+            return;
+        }
+        $merged = [];
+        $seen = [];
+        foreach (array_merge($own, $foreign) as $diagnostic) {
+            if (!is_array($diagnostic)) {
+                continue;
+            }
+            $key = json_encode([
+                $diagnostic['range'] ?? null,
+                $diagnostic['code'] ?? null,
+                $diagnostic['message'] ?? null,
+            ]);
+            if ($key === false || isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+            $merged[] = $diagnostic;
+        }
         Protocol::write($out, [
             'jsonrpc' => '2.0',
             'method' => 'textDocument/publishDiagnostics',
-            'params' => [
-                'uri' => $uri,
-                'diagnostics' => $text === null ? [] : $this->diagnostics($text, rawurldecode((string) parse_url($uri, PHP_URL_PATH))),
-            ],
+            'params' => ['uri' => $uri, 'diagnostics' => $merged],
         ]);
     }
 
-    private function diagnostics(string $text, string $path): array
+    private function diagnostics(string $text, string $path, string $languageId = 'php'): array
+    {
+        if ($this->symbols === null) {
+            return [];
+        }
+        if ($languageId === 'Blade' || str_ends_with($path, '.blade.php')) {
+            return $this->blade()?->diagnostics($text, $path) ?? [];
+        }
+        $inspections = $this->inspections();
+        if ($inspections !== null) {
+            return $inspections->diagnostics($text, $path, $languageId);
+        }
+
+        return $this->legacyDiagnostics($text, $path);
+    }
+
+    private function legacyDiagnostics(string $text, string $path): array
     {
         if ($this->symbols === null) {
             return [];
@@ -2058,11 +2468,17 @@ final class Server
     private function codeActions(array $params): array
     {
         $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $text = $this->documents[$uri] ?? '';
+        $diagnostics = is_array($params['context']['diagnostics'] ?? null) ? $params['context']['diagnostics'] : [];
+        $inspections = $this->inspections();
+        if ($inspections !== null) {
+            $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+            $fixes = $inspections->quickFixes($uri, $text, $path, $diagnostics);
+        } else {
+            $fixes = $this->quickFixActions($uri, $text, $diagnostics);
+        }
 
-        return array_merge(
-            $this->quickFixActions($uri, $this->documents[$uri] ?? '', $params['context']['diagnostics'] ?? []),
-            $this->docblockActions($params)
-        );
+        return array_merge($fixes, $this->docblockActions($params));
     }
 
     /**
@@ -2308,6 +2724,74 @@ final class Server
     }
 
     /* ----------------------------------------------------------------- helpers */
+
+    /**
+     * Hover for a member resolved by the Eloquent engine (relations, columns,
+     * accessors, methods, enum cases), including multi-line chains.
+     *
+     * @param array<string, mixed> $member
+     */
+    private function memberHover(array $member, string $text): ?array
+    {
+        $state = is_array($member['state'] ?? null) ? $member['state'] : [];
+        $class = (string) ($state['class'] ?? '');
+        $name = (string) ($member['name'] ?? '');
+        if ($class === '' || $name === '') {
+            return null;
+        }
+        $doc = null;
+        $info = $this->methodByName($class, $name);
+        if ($info !== null) {
+            $doc = $this->markdown($info);
+        }
+        $model = $this->symbols?->modelFor($class);
+        if ($doc === null && $model !== null) {
+            $relation = $model['relations'][$name] ?? null;
+            if ($relation !== null) {
+                $related = (string) ($relation['related'] ?? '');
+                $doc = "```php\n" . (string) ($relation['type'] ?? 'Relation') . ' ' . $related . "\n```\n\nRelation `{$name}` on `{$class}`";
+            } elseif (in_array($name, $model['columns'] ?? [], true)) {
+                $type = (string) ($model['casts'][$name] ?? $model['columnTypes'][$name] ?? 'column');
+                $doc = "```php\n{$type} \${$name}\n```\n\nColumn `{$name}` on `{$class}`";
+            } elseif (isset($model['accessors'][$name])) {
+                $doc = "Accessor `{$name}` on `{$class}`";
+            } elseif (isset($model['scopes'][$name])) {
+                $doc = "Scope `{$name}` on `{$class}`";
+            }
+        }
+        if ($doc === null && ($state['kind'] ?? '') === 'enum') {
+            $enum = $this->enumFor($class) ?? ($this->symbols?->enums()[$class] ?? null);
+            foreach ($enum['cases'] ?? [] as $case) {
+                if (($case['name'] ?? '') === $name) {
+                    $doc = "```php\n{$class}::{$name} = " . var_export($case['value'] ?? null, true) . "\n```\n\nEnum case";
+                    break;
+                }
+            }
+        }
+        if ($doc === null) {
+            return null;
+        }
+        $range = $this->offsetRange($text, (int) ($member['start'] ?? 0), max(1, (int) ($member['length'] ?? strlen($name))));
+
+        return ['contents' => ['kind' => 'markdown', 'value' => $doc], 'range' => $range];
+    }
+
+    /**
+     * @return array{start: array{line:int,character:int}, end: array{line:int,character:int}}
+     */
+    private function offsetRange(string $text, int $offset, int $length): array
+    {
+        $offset = max(0, min($offset, strlen($text)));
+        $before = substr($text, 0, $offset);
+        $line = substr_count($before, "\n");
+        $lastNewline = strrpos($before, "\n");
+        $character = $lastNewline === false ? strlen($before) : strlen($before) - $lastNewline - 1;
+
+        return [
+            'start' => ['line' => $line, 'character' => $character],
+            'end' => ['line' => $line, 'character' => $character + $length],
+        ];
+    }
 
     private function methodByName(string $class, string $name): ?array
     {

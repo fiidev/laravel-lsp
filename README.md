@@ -4,21 +4,31 @@ Laravel-aware LSP for Zed. No `laravel-ide-helper`, no changes to the project.
 
 ## How it works
 
-1. `bin/introspect.php` boots the Laravel app and reflects it: models (table columns,
-   relations, builder methods), facades (including manager forwarding such as
-   `Cache::get`), and their doc comments. Output is JSON.
-2. `bin/laravel-lsp` is a JSON-RPC language server that serves completion and hover
-   from that JSON.
-3. The project root comes from the LSP `initialize` request, so a Laravel project is
-   detected automatically. The introspection result is cached in
-   `~/.cache/laravel-lsp/` and refreshed when `composer.lock`, `app/Models`, `routes`,
-   `config` or `resources/views` changes.
-4. When phpactor is available, this server runs it underneath and proxies the session:
-   lifecycle messages are forwarded, completions are merged and deduplicated (Laravel
-   results first), and phpactor diagnostics are relayed to the editor. Editors only need
-   to connect to this one server. Set `LARAVEL_LSP_PROXY=0` to disable it.
+1. `bin/introspect.php` boots the Laravel app and reflects it: models (table
+   columns, relations, scopes, accessors, casts, enum casts), facades (including
+   manager forwarding such as `Cache::get`), controllers, routes and endpoints,
+   config, views, translations, form requests, policies, gates, middleware
+   aliases, Blade components, custom directives, typed view data and database
+   tables. Output is compact JSON.
+2. `bin/laravel-lsp` is a JSON-RPC language server that serves completion, hover,
+   definition, diagnostics, references, rename, signature help, code actions and
+   inlay hints from that JSON.
+3. The project root comes from the LSP `initialize` request, so a Laravel project
+   is detected automatically. The introspection result is cached in
+   `~/.cache/laravel-lsp/` and refreshed when `composer.lock`, `app/`, `routes/`,
+   `config/`, `resources/views/`, `lang/` or `database/factories/` changes.
+4. When phpactor is available, this server runs it underneath and proxies the
+   session: every unhandled request (references, document symbols, formatting,
+   rename, ...) is forwarded, completions are merged and deduplicated, and
+   phpactor diagnostics are merged with ours instead of overwriting them. Editors
+   only need to connect to this one server. Set `LARAVEL_LSP_PROXY=0` to disable
+   the proxy, `LARAVEL_LSP_PHPACTOR=/path/phpactor.phar` to pick a binary and
+   `LARAVEL_LSP_DEBUG=1` for stderr logging.
 
 ## Zed setup
+
+Through the extension (`laravel-lsp` in the Zed extension registry) nothing is
+needed. Manual configuration:
 
 ```json
 "lsp": {
@@ -37,20 +47,26 @@ Laravel-aware LSP for Zed. No `laravel-ide-helper`, no changes to the project.
 ## Features
 
 - Completion: model/builder methods, facade methods, model columns (with casts),
-  accessors, relations, `config()`, `view()`, `route()` (and its parameters), `env()`,
-  controller methods, request fields, and validation rules.
-- Hover: method signature/summary, route middleware for controller methods, and
-  validation rules for request fields.
-- Go to definition: methods, relations, config keys, Blade views, named routes,
-  and controller methods to their route registration.
-- Diagnostics: unknown model column, view, config key, route name, translation key,
-  enum value, `env()` outside config, and possible N+1 relation access.
+  accessors, relations, scopes, `config()`, `view()`, `route()` (and its
+  parameters), `env()`, controller methods, request fields, validation rules,
+  policy abilities, enum cases and enum query values, Blade directives, Blade
+  components and their props, typed Blade variables and `$var->` members.
+- Hover and definition: methods, relations, columns, scopes, enum cases, config
+  keys, routes, translations, policies, controller methods, Blade views,
+  components, directives.
+- Diagnostics: unknown model column, view, config key, route name, translation
+  key, enum value, ability, disk, middleware, validation rule, validation table,
+  route action, `env()` outside config, `$fillable` columns that do not exist,
+  possible N+1 relation access, and Blade unknown views/components.
 - Quick fixes: "did you mean" replacement for every unknown-* diagnostic.
-- Blade: directive completion, `$loop`/`$errors`/props/loop items, and variables the
-  controller passes to that view.
-- Code action: generate or merge model docblock (`@property`, `@property-read`,
-  `@mixin Builder`).
+- References and rename for config keys, translation keys, route names, view
+  names and Blade components.
+- Signature help for Laravel helpers, facades, model methods and instance calls.
+- Code actions: generate or merge model docblocks (`@property`, `@property-read`,
+  `@mixin Builder`) plus phpactor refactors.
 - Inlay hints: HTTP method, URI and route name above controller methods.
+- Multi-line aware: `User::where(\n 'email', ...)`, chained `->first()->`,
+  `$request->validated()`, `$this`, collections and docblocks resolve correctly.
 
 ## Build a single-file PHAR
 
@@ -59,14 +75,15 @@ php -d phar.readonly=0 build-phar.php
 php laravel-lsp.phar
 ```
 
-## Manual test
+## Tests
 
 ```sh
-php test/client.php /path/to/laravel-project
+php test/run-all.php /path/to/laravel-project
 ```
 
-Expected: completion for `User::cre`, `$user->notif`, `Cache::ge`, and hover docs for
-`User::create`.
+Every `test/*-test.php` is an assertion test (they print `all good` and exit 0);
+`test/client.php` drives the real server over the LSP protocol. The fixture used
+by the module tests is generated by `test/make-fixture.php`.
 
 ## Other editors
 

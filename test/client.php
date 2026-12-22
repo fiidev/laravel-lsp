@@ -80,7 +80,17 @@ $send(['jsonrpc' => '2.0', 'method' => 'textDocument/didOpen', 'params' => [
     'textDocument' => ['uri' => $uri, 'languageId' => 'php', 'version' => 1, 'text' => $text],
 ]]);
 
-$published = $receive();
+$published = null;
+for ($i = 0; $i < 20; $i++) {
+    $message = $receive();
+    if ($message === null) {
+        break;
+    }
+    if (($message['method'] ?? '') === 'textDocument/publishDiagnostics' && ($message['params']['uri'] ?? '') === $uri) {
+        $published = $message;
+        break;
+    }
+}
 $diagnostics = $published['params']['diagnostics'] ?? [];
 echo "diagnostics      -> ", count($diagnostics), ': ',
     implode(' | ', array_map(static fn (array $d): string => ($d['code'] ?? '?') . ' ' . $d['message'], $diagnostics)), "\n";

@@ -255,6 +255,112 @@ final class Symbols
     }
 
     /**
+     * Middleware aliases registered on the HTTP kernel, keyed by alias.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    public function middlewareAliases(): array
+    {
+        return $this->section('middlewareAliases');
+    }
+
+    /**
+     * Middleware groups (web, api, ...), each a list of middleware names.
+     *
+     * @return array<string, list<string>>
+     */
+    public function middlewareGroups(): array
+    {
+        return $this->section('middlewareGroups');
+    }
+
+    /**
+     * Gate abilities defined with Gate::define(), with file and line.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    public function gates(): array
+    {
+        return $this->section('gates');
+    }
+
+    /**
+     * Blade components keyed by tag name without the `x-` prefix (e.g. `alert`,
+     * `forms.input`). Anonymous components carry their view path; class
+     * components carry their class name and props.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    public function components(): array
+    {
+        return $this->section('components');
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function componentFor(string $name): ?array
+    {
+        $name = preg_replace('/^x-/', '', trim($name, '<>/ ')) ?? $name;
+        $name = str_replace(['.', '::'], ['.', '-'], $name);
+        $components = $this->components();
+        if (isset($components[$name])) {
+            return $components[$name];
+        }
+        $short = $name;
+        if (str_contains($name, '::')) {
+            $short = substr($name, strrpos($name, '::') + 2);
+        }
+        if ($short !== $name && isset($components[$short])) {
+            return $components[$short];
+        }
+
+        return null;
+    }
+
+    /**
+     * Translation values with their file and locale.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    public function translationDetails(): array
+    {
+        return $this->section('translationDetails');
+    }
+
+    /**
+     * Custom Blade directives and Blade::if() names, with the file where they
+     * are registered.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    public function customDirectives(): array
+    {
+        return $this->section('customDirectives');
+    }
+
+    /**
+     * Types of variables passed to each view from controllers, by dotted view
+     * name and variable name (without the `$`).
+     *
+     * @return array<string, array<string, array<string, mixed>>>
+     */
+    public function viewDataTypes(): array
+    {
+        return $this->section('viewDataTypes');
+    }
+
+    /**
+     * Database tables discovered through the connection's schema.
+     *
+     * @return list<string>
+     */
+    public function tables(): array
+    {
+        return array_values($this->section('tables'));
+    }
+
+    /**
      * @return array<string, mixed>|null
      */
     public function factoryFor(string $class): ?array

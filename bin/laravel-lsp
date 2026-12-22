@@ -5,6 +5,12 @@ declare(strict_types=1);
 
 require __DIR__ . '/../src/Protocol.php';
 require __DIR__ . '/../src/Symbols.php';
+foreach (['Proxy', 'Inspections', 'Eloquent', 'Blade', 'References', 'SignatureHelp', 'Actions'] as $module) {
+    $file = __DIR__ . '/../src/' . $module . '.php';
+    if (is_file($file)) {
+        require_once $file;
+    }
+}
 require __DIR__ . '/../src/Server.php';
 
 $options = getopt('', ['project::', 'symbols::']);
