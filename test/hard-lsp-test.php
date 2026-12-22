@@ -179,6 +179,35 @@ $open('file://' . $bladePath, $blade, 'Blade');
 $dirLabels = $labels($request('textDocument/completion', ['textDocument' => ['uri' => 'file://' . $bladePath], 'position' => ['line' => 0, 'character' => 3]]) ?? []);
 $check('blade @fo -> for/foreach/forelse', $dirLabels === ['@for', '@foreach', '@forelse'], implode(',', $dirLabels));
 
+/* ------------------------------------------------ 6. artisan runtime command */
+$send(['jsonrpc' => '2.0', 'id' => ++$id, 'method' => 'workspace/executeCommand', 'params' => [
+    'command' => 'laravel.artisan',
+    'arguments' => [['command' => 'route:list']],
+]]);
+$execId = $id;
+$showDocument = null;
+$execResponse = null;
+$deadline = microtime(true) + 60;
+while (microtime(true) < $deadline) {
+    $m = $receive();
+    if ($m === null) {
+        break;
+    }
+    if (($m['method'] ?? '') === 'window/showDocument') {
+        $showDocument = $m;
+        continue;
+    }
+    if (($m['id'] ?? null) === $execId) {
+        $execResponse = $m;
+        break;
+    }
+}
+$check('executeCommand answers', is_array($execResponse), json_encode($execResponse)[0] ?? '');
+$check('executeCommand opens a document', is_array($showDocument) && str_ends_with((string) ($showDocument['params']['uri'] ?? ''), '.md'), (string) ($showDocument['params']['uri'] ?? ''));
+$artisanFile = rawurldecode((string) parse_url((string) ($showDocument['params']['uri'] ?? ''), PHP_URL_PATH));
+$artisanText = is_file($artisanFile) ? (string) file_get_contents($artisanFile) : '';
+$check('artisan output contains routes', str_contains($artisanText, 'api/provider') || str_contains($artisanText, 'POST'), substr($artisanText, 0, 60));
+
 $send(['jsonrpc' => '2.0', 'id' => ++$id, 'method' => 'shutdown']);
 $wait($id, 5.0);
 $send(['jsonrpc' => '2.0', 'method' => 'exit']);

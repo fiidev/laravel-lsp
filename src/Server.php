@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.7.5';
+    public const VERSION = '0.8.0';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -336,11 +336,87 @@ final class Server
                 $this->forwardOrNull($out, $id, $method, $params);
 
                 return;
+            case 'workspace/executeCommand':
+                $this->executeCommand($params, $out, $id);
+
+                return;
             default:
                 if ($id !== null) {
                     $this->forwardOrNull($out, $id, $method, $params);
                 }
         }
+    }
+
+    /**
+     * Runs an artisan command for the editor and shows the output in a
+     * scratch markdown buffer (window/showDocument).
+     *
+     * @param resource $out
+     */
+    private function executeCommand(array $params, $out, int|string|null $id): void
+    {
+        $command = (string) ($params['command'] ?? '');
+        $arguments = is_array($params['arguments'] ?? null) ? $params['arguments'] : [];
+        if ($this->project === null || !in_array($command, ['laravel.artisan', 'laravel.routeList', 'laravel.tinker'], true)) {
+            $this->respond($out, $id, null);
+
+            return;
+        }
+        $artisan = 'route:list';
+        $options = '';
+        if ($command === 'laravel.tinker') {
+            $code = $arguments[0]['code'] ?? $arguments[0] ?? '';
+            $code = is_string($code) ? trim($code) : '';
+            if ($code === '') {
+                $this->respond($out, $id, null);
+
+                return;
+            }
+            $artisan = 'tinker';
+            $options = ' --execute=' . escapeshellarg($code);
+        } elseif ($command === 'laravel.artisan') {
+            $first = $arguments[0] ?? null;
+            if (is_array($first)) {
+                $artisan = (string) ($first['command'] ?? 'route:list');
+                $extra = is_array($first['args'] ?? null) ? $first['args'] : [];
+                foreach ($extra as $arg) {
+                    if (is_string($arg) && preg_match('/^[A-Za-z0-9:_\-.=\/ ]+$/', $arg)) {
+                        $options .= ' ' . escapeshellarg($arg);
+                    }
+                }
+            } elseif (is_string($first) && $first !== '') {
+                $artisan = $first;
+            }
+        }
+        if (!preg_match('/^[A-Za-z0-9:_\-.]+$/', $artisan)) {
+            $this->respond($out, $id, null);
+
+            return;
+        }
+        $cmd = escapeshellarg(PHP_BINARY) . ' artisan ' . escapeshellarg($artisan) . $options . ' 2>&1';
+        $output = [];
+        $code = 0;
+        exec('cd ' . escapeshellarg($this->project) . ' && timeout 30 ' . $cmd, $output, $code);
+        $text = trim(implode("\n", $output));
+        if ($text === '') {
+            $text = '(no output, exit ' . $code . ')';
+        }
+        $cacheHome = getenv('XDG_CACHE_HOME') ?: (getenv('HOME') . '/.cache');
+        $dir = rtrim((string) $cacheHome, '/') . '/laravel-lsp';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0777, true);
+        }
+        $file = $dir . '/artisan-' . preg_replace('/[^a-z0-9]+/i', '-', $artisan) . '.md';
+        @file_put_contents($file, "# php artisan {$artisan}\n\n```\n{$text}\n```\n");
+        if (is_resource($out)) {
+            Protocol::write($out, [
+                'jsonrpc' => '2.0',
+                'id' => $this->nextInternalId(),
+                'method' => 'window/showDocument',
+                'params' => ['uri' => 'file://' . $file, 'external' => false, 'takeFocus' => false],
+            ]);
+        }
+        $this->respond($out, $id, ['success' => true, 'file' => $file]);
     }
 
     private function capabilities(): array
@@ -364,6 +440,7 @@ final class Server
             'inlayHintProvider' => true,
             'renameProvider' => ['prepareProvider' => true],
             'selectionRangeProvider' => true,
+            'executeCommandProvider' => ['commands' => ['laravel.artisan', 'laravel.routeList', 'laravel.tinker']],
         ];
     }
 
@@ -2684,7 +2761,21 @@ final class Server
             $fixes = $this->quickFixActions($uri, $text, $diagnostics);
         }
 
-        return array_merge($fixes, $this->docblockActions($params), $this->generatedActions($params));
+        $actions = array_merge($fixes, $this->docblockActions($params), $this->generatedActions($params));
+        $routesPath = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        if (str_contains(str_replace('\\', '/', $routesPath), '/routes/')) {
+            $actions[] = [
+                'title' => 'Artisan: route:list',
+                'kind' => 'quickfix',
+                'command' => [
+                    'title' => 'route:list',
+                    'command' => 'laravel.artisan',
+                    'arguments' => [['command' => 'route:list']],
+                ],
+            ];
+        }
+
+        return $actions;
     }
 
     /**
