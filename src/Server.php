@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.4';
+    public const VERSION = '0.8.5';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -569,24 +569,30 @@ final class Server
     private function mergedCodeActions(array $params): array
     {
         $own = $this->codeActions($params);
-        if (!$this->proxyReady()) {
-            return $own;
+        $backends = [];
+        if ($this->proxyReady()) {
+            $backends[] = $this->proxy;
         }
-        $id = $this->nextInternalId();
-        if (!$this->proxy->requestInternal($id, 'textDocument/codeAction', $params)) {
-            return $own;
+        if ($this->phpBackendReady()) {
+            $backends[] = $this->phpBackend;
         }
-        $response = $this->proxy->waitFor($id, 3.0);
-        $foreign = $response['result'] ?? [];
-        if (is_array($foreign) && isset($foreign['items'])) {
-            $foreign = $foreign['items'];
-        }
-        if (!is_array($foreign)) {
-            return $own;
-        }
-        foreach ($foreign as $action) {
-            if (is_array($action) && isset($action['title']) && is_string($action['title'])) {
-                $own[] = $action;
+        foreach ($backends as $backend) {
+            $id = $this->nextInternalId();
+            if (!$backend->requestInternal($id, 'textDocument/codeAction', $params)) {
+                continue;
+            }
+            $response = $backend->waitFor($id, 3.0);
+            $foreign = $response['result'] ?? [];
+            if (is_array($foreign) && isset($foreign['items'])) {
+                $foreign = $foreign['items'];
+            }
+            if (!is_array($foreign)) {
+                continue;
+            }
+            foreach ($foreign as $action) {
+                if (is_array($action) && isset($action['title']) && is_string($action['title'])) {
+                    $own[] = $action;
+                }
             }
         }
 
