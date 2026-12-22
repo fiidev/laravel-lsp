@@ -17,6 +17,16 @@ $symbolsFile = $dir . '/symbols.json';
 file_put_contents($symbolsFile, json_encode([
     'project' => $dir,
     'models' => [
+        'App\\Models\\Provider' => [
+            'table' => 'providers', 'file' => $dir . '/app/Models/Provider.php', 'line' => 1,
+            'columns' => ['id', 'name'], 'columnTypes' => ['id' => 'integer', 'name' => 'varchar(255)'],
+            'casts' => [], 'enumCasts' => [], 'relations' => [], 'accessors' => [], 'methods' => [],
+        ],
+        'App\\Models\\Invoice' => [
+            'table' => 'invoices', 'file' => $dir . '/app/Models/Invoice.php', 'line' => 1,
+            'columns' => ['id', 'user_id', 'total'], 'columnTypes' => ['id' => 'integer', 'user_id' => 'bigint', 'total' => 'decimal'],
+            'casts' => [], 'enumCasts' => [], 'relations' => [], 'accessors' => [], 'methods' => [],
+        ],
         'App\\Models\\User' => [
             'table' => 'users',
             'file' => $dir . '/app/Models/User.php',
@@ -143,6 +153,8 @@ assert_contains('UpdateUserRequest', $updateText, 'update parameter type replace
 
 // model file -> policy + observer generation
 $modelText = "<?php\nnamespace App\\Models;\nclass User extends Model {}\n";
+@mkdir($dir . '/app/Models', 0777, true);
+file_put_contents($dir . '/app/Models/User.php', $modelText);
 $modelActions = $actions->codeActions('file://' . $dir . '/app/Models/User.php', $modelText, $dir . '/app/Models/User.php', $params(3));
 $policy = $find($modelActions, 'Create UserPolicy');
 $observer = $find($modelActions, 'Create UserObserver');
@@ -153,6 +165,15 @@ assert_contains('public function update(User $user, User $model): bool', $policy
 $observerText = (string) ($observer['edit']['documentChanges'][1]['edits'][0]['newText'] ?? '');
 assert_contains('class UserObserver', $observerText, 'observer class content');
 assert_contains('public function created(User $model): void', $observerText, 'observer created hook');
+$belongsTo = $find($modelActions, 'Add provider(): BelongsTo relation');
+$hasMany = $find($modelActions, 'Add invoices(): HasMany relation');
+assert_true($belongsTo !== null && $hasMany !== null, 'model generates relation actions');
+$belongsToText = (string) ($belongsTo['edit']['changes']['file://' . $dir . '/app/Models/User.php'][1]['newText'] ?? '');
+assert_contains('public function provider(): BelongsTo', $belongsToText, 'belongsTo method');
+assert_contains('$this->belongsTo(Provider::class)', $belongsToText, 'belongsTo target');
+$hasManyText = (string) ($hasMany['edit']['changes']['file://' . $dir . '/app/Models/User.php'][1]['newText'] ?? '');
+assert_contains('public function invoices(): HasMany', $hasManyText, 'hasMany method');
+assert_contains('$this->hasMany(Invoice::class)', $hasManyText, 'hasMany target');
 
 // non-controller file -> nothing
 $plain = $dir . '/app/Services/UserService.php';

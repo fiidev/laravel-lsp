@@ -359,6 +359,7 @@ PHP;
             return [];
         }
         $short = Symbols::short($fqcn);
+        $text = (string) @file_get_contents($path);
         $actions = [];
         $policyPath = $this->project . '/app/Policies/' . $short . 'Policy.php';
         if (!is_file($policyPath)) {
@@ -378,8 +379,176 @@ PHP;
                 $this->renderObserver($short, $fqcn)
             );
         }
+        if ($text !== '') {
+            $actions = array_merge($actions, $this->relationActions($text, $path, $fqcn, $model));
+        }
 
         return $actions;
+    }
+
+    /**
+     * Relation stubs for a model: belongsTo from its own `*_id` columns and
+     * hasMany for other models pointing at it.
+     *
+     * @param array<string, mixed> $model
+     * @return list<array<string, mixed>>
+     */
+    private function relationActions(string $text, string $path, string $fqcn, array $model): array
+    {
+        $actions = [];
+        $existing = is_array($model['relations'] ?? null) ? $model['relations'] : [];
+        $columns = is_array($model['columns'] ?? null) ? $model['columns'] : [];
+        foreach ($columns as $column) {
+            $column = (string) $column;
+            if (!str_ends_with($column, '_id') || $column === 'id') {
+                continue;
+            }
+            $stem = substr($column, 0, -3);
+            if ($stem === '') {
+                continue;
+            }
+            $name = lcfirst(str_replace(' ', '', ucwords(str_replace('_', ' ', $stem))));
+            if (isset($existing[$name])) {
+                continue;
+            }
+            $related = $this->modelClassForStem($stem);
+            if ($related === null || $related === $fqcn) {
+                continue;
+            }
+            $actions[] = $this->insertMethodAction(
+                'Add ' . $name . '(): BelongsTo relation',
+                $text,
+                $path,
+                $this->renderRelation($name, 'BelongsTo', $related),
+                ['Illuminate\\Database\\Eloquent\\Relations\\BelongsTo', $related]
+            );
+            if (count($actions) >= 4) {
+                break;
+            }
+        }
+        $short = Symbols::short($fqcn);
+        foreach ($this->symbols->models() as $otherFqcn => $other) {
+            $otherFqcn = (string) $otherFqcn;
+            if ($otherFqcn === $fqcn || !is_array($other)) {
+                continue;
+            }
+            $otherColumns = is_array($other['columns'] ?? null) ? $other['columns'] : [];
+            $foreignKey = null;
+            foreach ($otherColumns as $candidate) {
+                $candidate = (string) $candidate;
+                if (str_ends_with($candidate, '_id') && strcasecmp(substr($candidate, 0, -3), $short) === 0) {
+                    $foreignKey = $candidate;
+                    break;
+                }
+            }
+            if ($foreignKey === null) {
+                continue;
+            }
+            $name = (string) ($other['table'] ?? '');
+            if ($name === '') {
+                $name = lcfirst(Symbols::short($otherFqcn)) . 's';
+            }
+            if (isset($existing[$name])) {
+                continue;
+            }
+            $actions[] = $this->insertMethodAction(
+                'Add ' . $name . '(): HasMany relation',
+                $text,
+                $path,
+                $this->renderRelation($name, 'HasMany', $otherFqcn),
+                ['Illuminate\\Database\\Eloquent\\Relations\\HasMany', $otherFqcn]
+            );
+            if (count($actions) >= 6) {
+                break;
+            }
+        }
+
+        return $actions;
+    }
+
+    private function modelClassForStem(string $stem): ?string
+    {
+        $wanted = strtolower($stem);
+        foreach ($this->symbols->models() as $fqcn => $model) {
+            $short = strtolower(Symbols::short((string) $fqcn));
+            $table = strtolower((string) (is_array($model) ? ($model['table'] ?? '') : ''));
+            if ($short === $wanted || $short === $wanted . 's' || $table === $wanted || $table === $wanted . 's') {
+                return (string) $fqcn;
+            }
+        }
+
+        return null;
+    }
+
+    private function renderRelation(string $name, string $type, string $related): string
+    {
+        $relatedShort = Symbols::short($related);
+
+        return <<<PHP
+    public function {$name}(): {$type}
+    {
+        return \$this->{$this->relationMethod($type)}({$relatedShort}::class);
+    }
+PHP;
+    }
+
+    private function relationMethod(string $type): string
+    {
+        return match ($type) {
+            'HasMany' => 'hasMany',
+            'HasOne' => 'hasOne',
+            'BelongsToMany' => 'belongsToMany',
+            default => 'belongsTo',
+        };
+    }
+
+    /**
+     * Action inserting a method before the final closing brace, adding any
+     * missing imports.
+     *
+     * @param list<string> $imports
+     * @return array<string, mixed>
+     */
+    private function insertMethodAction(string $title, string $text, string $path, string $method, array $imports): array
+    {
+        $uri = 'file://' . $path;
+        $lines = preg_split('/\R/', $text) ?: [];
+        $braceLine = 0;
+        foreach ($lines as $index => $line) {
+            if (rtrim($line) === '}') {
+                $braceLine = $index;
+            }
+        }
+        $missing = [];
+        foreach ($imports as $import) {
+            if (!str_contains($text, 'use ' . $import . ';')) {
+                $missing[] = 'use ' . $import . ';';
+            }
+        }
+        $edits = [];
+        if ($missing !== []) {
+            $importLine = $this->importInsertLine($text);
+            $edits[] = [
+                'range' => [
+                    'start' => ['line' => $importLine, 'character' => 0],
+                    'end' => ['line' => $importLine, 'character' => 0],
+                ],
+                'newText' => implode("\n", $missing) . "\n",
+            ];
+        }
+        $edits[] = [
+            'range' => [
+                'start' => ['line' => $braceLine, 'character' => 0],
+                'end' => ['line' => $braceLine, 'character' => 0],
+            ],
+            'newText' => $method . "\n\n",
+        ];
+
+        return [
+            'title' => $title,
+            'kind' => 'refactor',
+            'edit' => ['changes' => [$uri => $edits]],
+        ];
     }
 
     /**
