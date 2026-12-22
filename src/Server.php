@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.1';
+    public const VERSION = '0.8.2';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -357,6 +357,11 @@ final class Server
     {
         $command = (string) ($params['command'] ?? '');
         $arguments = is_array($params['arguments'] ?? null) ? $params['arguments'] : [];
+        if ($command === 'laravel.dbModeler') {
+            $this->runDbModeler($out, $id, $arguments);
+
+            return;
+        }
         if ($this->project === null || !in_array($command, ['laravel.artisan', 'laravel.routeList', 'laravel.tinker'], true)) {
             $this->respond($out, $id, null);
 
@@ -419,6 +424,71 @@ final class Server
         $this->respond($out, $id, ['success' => true, 'file' => $file]);
     }
 
+    /**
+     * Runs db-modeler against the project database and shows the ERD.
+     * With `write` the generated models are also written into app/Models.
+     *
+     * @param resource $out
+     */
+    private function runDbModeler($out, int|string|null $id, array $arguments): void
+    {
+        $script = $this->dbModelerScript();
+        if ($this->project === null || $script === null) {
+            $this->respond($out, $id, null);
+
+            return;
+        }
+        $options = $arguments[0] ?? [];
+        $write = is_array($options) && !empty($options['write']);
+        $cacheHome = getenv('XDG_CACHE_HOME') ?: (getenv('HOME') . '/.cache');
+        $outDir = rtrim((string) $cacheHome, '/') . '/laravel-lsp/modeler-out';
+        if (is_dir($outDir)) {
+            exec('rm -rf ' . escapeshellarg($outDir));
+        }
+        @mkdir($outDir, 0777, true);
+        $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script) . ' '
+            . escapeshellarg($this->project) . ' -o ' . escapeshellarg($outDir)
+            . ($write ? ' -w' : '') . ' 2>&1';
+        $output = [];
+        $code = 0;
+        exec('timeout 120 ' . $cmd, $output, $code);
+        $text = trim(implode("\n", $output));
+        $erd = $outDir . '/erd.md';
+        $body = is_file($erd) ? (string) file_get_contents($erd) : $text;
+        $file = $outDir . '/modeler-report.md';
+        @file_put_contents($file, '# db-modeler' . ($write ? ' (written to app/Models)' : ' (preview)') . "\n\n```\n{$text}\n```\n\n" . $body . "\n");
+        if (is_resource($out)) {
+            Protocol::write($out, [
+                'jsonrpc' => '2.0',
+                'id' => $this->nextInternalId(),
+                'method' => 'window/showDocument',
+                'params' => ['uri' => 'file://' . $file, 'external' => false, 'takeFocus' => false],
+            ]);
+        }
+        $this->respond($out, $id, ['success' => $code === 0, 'file' => $file, 'written' => $write]);
+    }
+
+    private function dbModelerScript(): ?string
+    {
+        $env = getenv('LARAVEL_LSP_DB_MODELER');
+        $candidates = [];
+        if (is_string($env) && $env !== '') {
+            $candidates[] = $env;
+        }
+        $candidates[] = dirname(__DIR__, 2) . '/db-modeler/bin/modeler.php';
+        $home = getenv('HOME');
+        if (is_string($home) && $home !== '') {
+            $candidates[] = $home . '/.local/share/db-modeler/bin/modeler.php';
+        }
+        foreach ($candidates as $candidate) {
+            if (is_file($candidate)) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
     private function capabilities(): array
     {
         return [
@@ -440,7 +510,7 @@ final class Server
             'inlayHintProvider' => true,
             'renameProvider' => ['prepareProvider' => true],
             'selectionRangeProvider' => true,
-            'executeCommandProvider' => ['commands' => ['laravel.artisan', 'laravel.routeList', 'laravel.tinker']],
+            'executeCommandProvider' => ['commands' => ['laravel.artisan', 'laravel.routeList', 'laravel.tinker', 'laravel.dbModeler']],
         ];
     }
 
@@ -2834,6 +2904,24 @@ final class Server
                     'title' => 'route:list',
                     'command' => 'laravel.artisan',
                     'arguments' => [['command' => 'route:list']],
+                ],
+            ];
+            $actions[] = [
+                'title' => 'DB: preview Eloquent models',
+                'kind' => 'quickfix',
+                'command' => [
+                    'title' => 'db-modeler preview',
+                    'command' => 'laravel.dbModeler',
+                    'arguments' => [['write' => false]],
+                ],
+            ];
+            $actions[] = [
+                'title' => 'DB: generate Eloquent models into app/Models',
+                'kind' => 'quickfix',
+                'command' => [
+                    'title' => 'db-modeler write',
+                    'command' => 'laravel.dbModeler',
+                    'arguments' => [['write' => true]],
                 ],
             ];
         }

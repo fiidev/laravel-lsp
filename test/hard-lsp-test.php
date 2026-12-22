@@ -217,6 +217,34 @@ $artisanFile = rawurldecode((string) parse_url((string) ($showDocument['params']
 $artisanText = is_file($artisanFile) ? (string) file_get_contents($artisanFile) : '';
 $check('artisan output contains routes', str_contains($artisanText, 'api/provider') || str_contains($artisanText, 'POST'), substr($artisanText, 0, 60));
 
+/* ------------------------------------------------ 8. db-modeler command */
+$send(['jsonrpc' => '2.0', 'id' => ++$id, 'method' => 'workspace/executeCommand', 'params' => [
+    'command' => 'laravel.dbModeler',
+    'arguments' => [['write' => false]],
+]]);
+$modelerId = $id;
+$modelerDoc = null;
+$modelerResponse = null;
+$deadline = microtime(true) + 120;
+while (microtime(true) < $deadline) {
+    $m = $receive();
+    if ($m === null) {
+        break;
+    }
+    if (($m['method'] ?? '') === 'window/showDocument') {
+        $modelerDoc = $m;
+        continue;
+    }
+    if (($m['id'] ?? null) === $modelerId) {
+        $modelerResponse = $m;
+        break;
+    }
+}
+$check('db-modeler command answers', is_array($modelerResponse), json_encode($modelerResponse)[0] ?? '');
+$modelerFile = rawurldecode((string) parse_url((string) ($modelerDoc['params']['uri'] ?? ''), PHP_URL_PATH));
+$modelerText = is_file($modelerFile) ? (string) file_get_contents($modelerFile) : '';
+$check('db-modeler opens the ERD report', $modelerDoc !== null && str_contains($modelerText, 'erDiagram'), substr($modelerText, 0, 60));
+
 $send(['jsonrpc' => '2.0', 'id' => ++$id, 'method' => 'shutdown']);
 $wait($id, 5.0);
 $send(['jsonrpc' => '2.0', 'method' => 'exit']);
