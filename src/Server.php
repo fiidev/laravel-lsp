@@ -195,7 +195,7 @@ final class Server
                         'codeActionProvider' => true,
                         'inlayHintProvider' => true,
                     ],
-                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.5.0'],
+                    'serverInfo' => ['name' => 'laravel-lsp', 'version' => '0.5.1'],
                 ]);
 
                 return;
@@ -1591,6 +1591,9 @@ final class Server
                 return null;
             }
             $text = implode('|', $route['methods'] ?? []) . ' ' . ($route['uri'] ?? '');
+            if (preg_match_all('/\{([A-Za-z0-9_]+)\??\}/', (string) ($route['uri'] ?? ''), $params)) {
+                $text .= "\n\nParameters: `" . implode(', ', array_unique($params[1])) . '`';
+            }
             if (($route['middleware'] ?? []) !== []) {
                 $text .= "\n\nMiddleware: `" . implode(', ', $route['middleware']) . '`';
             }
@@ -1857,6 +1860,34 @@ final class Server
                 }
             }
 
+            if (preg_match_all('/(?:authorize|can|cannot|allows|denies)\(\s*\'([^\']+)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                $policies = $this->symbols->policies();
+                $known = [];
+                foreach ($policies as $policy) {
+                    foreach ($policy['methods'] ?? [] as $method) {
+                        $known[$method['name']] = true;
+                    }
+                }
+                preg_match_all('/Gate::define\(\s*\'([^\']+)\'/', $text, $gates);
+                foreach ($matches as $match) {
+                    $ability = $match[1][0];
+                    if ($policies === [] || isset($known[$ability]) || in_array($ability, $gates[1], true)) {
+                        continue;
+                    }
+                    $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($ability), sprintf('Ability "%s" is not defined in any policy or gate', $ability), 'laravel.unknown_ability', 2);
+                }
+            }
+
+            if (preg_match_all('/Storage::disk\(\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+                $config = $this->symbols->config();
+                foreach ($matches as $match) {
+                    $disk = $match[1][0];
+                    if ($config !== [] && !isset($config['filesystems.disks.' . $disk])) {
+                        $diagnostics[] = $this->diagnostic($lineNo, $match[1][1], strlen($disk), sprintf('Disk "%s" is not configured', $disk), 'laravel.unknown_disk', 2);
+                    }
+                }
+            }
+
             if (preg_match_all('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::where\(\s*\'([^\']+)\'\s*,\s*\'([^\']*)\'/', $line, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
                 foreach ($matches as $match) {
                     $enum = $this->symbols->modelFor($match[1][0])['enumCasts'][$match[2][0]] ?? null;
@@ -1874,6 +1905,22 @@ final class Server
                             2
                         );
                     }
+                }
+            }
+        }
+
+        if ($this->symbols !== null && ($model = $this->symbols->modelByFile($path)) !== null && $model['columns'] !== []
+            && preg_match_all('/\$fillable\s*=\s*\[(.*?)\]/s', $text, $blocks, PREG_OFFSET_CAPTURE)) {
+            foreach ($blocks[1] as $block) {
+                if (!preg_match_all('/[\'"]([A-Za-z0-9_]+)[\'"]/', $block[0], $fields, PREG_OFFSET_CAPTURE)) {
+                    continue;
+                }
+                foreach ($fields[1] as $field) {
+                    if (in_array($field[0], $model['columns'], true)) {
+                        continue;
+                    }
+                    [$fieldLine, $fieldChar] = $this->positionAt($text, $block[1] + $field[1]);
+                    $diagnostics[] = $this->diagnostic($fieldLine, $fieldChar, strlen($field[0]), sprintf('Column "%s" does not exist on table "%s"', $field[0], (string) $model['table']), 'laravel.unknown_fillable', 2);
                 }
             }
         }
@@ -2027,6 +2074,7 @@ final class Server
             return [];
         }
         $lines = preg_split('/\R/', $text) ?: [];
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
         $actions = [];
         foreach ($diagnostics as $diagnostic) {
             if (($diagnostic['source'] ?? '') !== 'laravel-lsp') {
@@ -2043,7 +2091,7 @@ final class Server
             if ($value === '') {
                 continue;
             }
-            $candidates = $this->candidatesFor((string) ($diagnostic['code'] ?? ''), $lines[$lineNo] ?? '', $value);
+            $candidates = $this->candidatesFor((string) ($diagnostic['code'] ?? ''), $lines[$lineNo] ?? '', $value, $path);
             $nearest = $this->nearest($value, $candidates);
             if ($nearest === null) {
                 continue;
@@ -2063,7 +2111,7 @@ final class Server
         return $actions;
     }
 
-    private function candidatesFor(string $code, string $line, string $value): array
+    private function candidatesFor(string $code, string $line, string $value, string $path): array
     {
         if ($code === 'laravel.unknown_column') {
             if (preg_match('/([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)::/', $line, $match)) {
@@ -2071,6 +2119,31 @@ final class Server
             }
 
             return [];
+        }
+        if ($code === 'laravel.unknown_fillable') {
+            $model = $this->symbols?->modelByFile($path);
+
+            return $model['columns'] ?? [];
+        }
+        if ($code === 'laravel.unknown_ability') {
+            $abilities = [];
+            foreach ($this->symbols?->policies() ?? [] as $policy) {
+                foreach ($policy['methods'] ?? [] as $method) {
+                    $abilities[] = (string) $method['name'];
+                }
+            }
+
+            return array_values(array_unique($abilities));
+        }
+        if ($code === 'laravel.unknown_disk') {
+            $disks = [];
+            foreach (array_keys($this->symbols?->config() ?? []) as $key) {
+                if (str_starts_with($key, 'filesystems.disks.')) {
+                    $disks[] = substr($key, strlen('filesystems.disks.'));
+                }
+            }
+
+            return array_values(array_unique($disks));
         }
         if ($code === 'laravel.unknown_view') {
             return array_keys($this->symbols?->views() ?? []);
@@ -2444,6 +2517,16 @@ final class Server
         }
 
         return ['kind' => 'model', 'class' => $class];
+    }
+
+    private function positionAt(string $text, int $offset): array
+    {
+        $before = substr($text, 0, max(0, $offset));
+        $line = substr_count($before, "\n");
+        $last = strrpos($before, "\n");
+        $character = $last === false ? strlen($before) : strlen($before) - $last - 1;
+
+        return [$line, $character];
     }
 
     private function inferVariableType(string $text, string $variable): ?string
