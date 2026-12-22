@@ -47,6 +47,16 @@ final class Symbols
     }
 
     /**
+     * Every discovered Eloquent model, keyed by FQCN.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    public function models(): array
+    {
+        return $this->section('models');
+    }
+
+    /**
      * @return array<string, mixed>|null
      */
     public function modelFor(string $class): ?array

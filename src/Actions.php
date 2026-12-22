@@ -1,0 +1,495 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LaravelLsp;
+
+/**
+ * Generated code actions for Laravel controllers: validation arrays derived
+ * from the Eloquent model behind a controller method.
+ */
+final class Actions
+{
+    private const SKIP_COLUMNS = ['id', 'created_at', 'updated_at', 'deleted_at'];
+
+    public function __construct(private Symbols $symbols, private ?string $project = null)
+    {
+    }
+
+    /**
+     * @param array<string, mixed> $params textDocument/codeAction params
+     * @return list<array<string, mixed>>
+     */
+    public function codeActions(string $uri, string $text, string $path, array $params): array
+    {
+        if ($this->symbols->isEmpty() || $text === '' || !$this->isControllerPath($path)) {
+            return [];
+        }
+        $line = (int) ($params['range']['start']['line'] ?? 0);
+        $method = $this->methodAt($text, $line);
+        if ($method === null) {
+            return [];
+        }
+        $model = $this->modelForMethod($text, $method, $path);
+        if ($model === null) {
+            return [];
+        }
+        [$fqcn, $data] = $model;
+        $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
+        if (!str_contains($body, '$request')) {
+            return [];
+        }
+        $isUpdate = (bool) preg_match('/update|edit|patch|put/i', $method['name']);
+        $rules = $this->rulesFor($data, $isUpdate);
+        if ($rules === []) {
+            return [];
+        }
+        $short = Symbols::short($fqcn);
+        $lines = preg_split('/\R/', $text) ?: [];
+
+        $validate = $this->validateBlock($text, $method);
+        if ($validate === null) {
+            $indent = $this->bodyIndent($lines, $method);
+            $entries = $this->renderRules($rules, $indent . '    ');
+            $insertLine = $method['openLine'] + 1;
+            $newText = $indent . '$request->validate([' . "\n" . $entries . "\n" . $indent . ']);' . "\n";
+
+            return [[
+                'title' => 'Add validation from ' . $short,
+                'kind' => 'quickfix',
+                'isPreferred' => true,
+                'edit' => ['changes' => [$uri => [[
+                    'range' => [
+                        'start' => ['line' => $insertLine, 'character' => 0],
+                        'end' => ['line' => $insertLine, 'character' => 0],
+                    ],
+                    'newText' => $newText,
+                ]]]],
+            ]];
+        }
+
+        $existing = $this->existingKeys($validate['inner']);
+        $missing = array_diff_key($rules, array_fill_keys($existing, true));
+        if ($missing === []) {
+            return [];
+        }
+        $indent = $validate['indent'] !== '' ? $validate['indent'] : $this->bodyIndent($lines, $method) . '    ';
+        $entries = $this->renderRules($missing, $indent);
+        $insertLine = $validate['closeLine'];
+        $newText = $entries . "\n";
+
+        return [[
+            'title' => sprintf('Add %d missing validation rule%s from %s', count($missing), count($missing) === 1 ? '' : 's', $short),
+            'kind' => 'quickfix',
+            'isPreferred' => true,
+            'edit' => ['changes' => [$uri => [[
+                'range' => [
+                    'start' => ['line' => $insertLine, 'character' => 0],
+                    'end' => ['line' => $insertLine, 'character' => 0],
+                ],
+                'newText' => $newText,
+            ]]]],
+        ]];
+    }
+
+    private function isControllerPath(string $path): bool
+    {
+        if (str_contains(str_replace('\\', '/', $path), '/Http/Controllers/')) {
+            return true;
+        }
+        foreach ($this->symbols->controllers() as $controller) {
+            $file = $controller['file'] ?? null;
+            if (is_string($file) && (realpath($file) ?: $file) === (realpath($path) ?: $path)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Method whose signature/body contains $line.
+     *
+     * @return array{name:string, startLine:int, openLine:int, bodyStart:int, bodyEnd:int, signature:string}|null
+     */
+    private function methodAt(string $text, int $line): ?array
+    {
+        $lines = preg_split('/\R/', $text) ?: [];
+        $offset = 0;
+        $lineStarts = [];
+        foreach ($lines as $index => $content) {
+            $lineStarts[$index] = $offset;
+            $offset += strlen($content) + 1;
+        }
+        $candidate = null;
+        for ($i = min($line, count($lines) - 1); $i >= 0; $i--) {
+            if (preg_match('/\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/', $lines[$i], $match)) {
+                $candidate = ['name' => $match[1], 'startLine' => $i];
+                break;
+            }
+        }
+        if ($candidate === null) {
+            return null;
+        }
+        $startOffset = $lineStarts[$candidate['startLine']] + (int) strpos($lines[$candidate['startLine']], 'function');
+        $open = strpos($text, '{', $startOffset);
+        if ($open === false) {
+            return null;
+        }
+        $close = $this->matchingBrace($text, $open);
+        if ($close === null) {
+            return null;
+        }
+        [$openLine] = $this->positionAt($text, $open);
+        $signatureEnd = strrpos(substr($text, $startOffset, $open - $startOffset), ')');
+        $signature = $signatureEnd === false ? '' : substr($text, $startOffset, $signatureEnd + 1);
+
+        return [
+            'name' => $candidate['name'],
+            'startLine' => $candidate['startLine'],
+            'openLine' => $openLine,
+            'bodyStart' => $open + 1,
+            'bodyEnd' => $close,
+            'signature' => $signature,
+        ];
+    }
+
+    /**
+     * @param array{name:string, startLine:int, openLine:int, bodyStart:int, bodyEnd:int, signature:string} $method
+     * @return array{0:string, 1:array<string, mixed>}|null
+     */
+    private function modelForMethod(string $text, array $method, string $path): ?array
+    {
+        if (preg_match_all('/([A-Z][A-Za-z0-9_\\\\]*)\s+\$[A-Za-z_][A-Za-z0-9_]*/', $method['signature'], $matches)) {
+            foreach ($matches[1] as $class) {
+                $model = $this->symbols->modelFor($class);
+                if ($model !== null) {
+                    return [$this->canonicalModelClass($class), $model];
+                }
+            }
+        }
+        $controllerClass = $this->classFromFile($text, $path);
+        if ($controllerClass !== null) {
+            $short = Symbols::short($controllerClass);
+            if (str_ends_with($short, 'Controller')) {
+                $guess = substr($short, 0, -strlen('Controller'));
+                $model = $this->symbols->modelFor($guess);
+                if ($model !== null) {
+                    return [$this->canonicalModelClass($guess), $model];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function canonicalModelClass(string $class): string
+    {
+        $class = ltrim($class, '\\');
+        foreach ($this->symbols->models() as $fqcn => $model) {
+            if (strcasecmp((string) $fqcn, $class) === 0 || strcasecmp(Symbols::short((string) $fqcn), Symbols::short($class)) === 0) {
+                return (string) $fqcn;
+            }
+        }
+
+        return $class;
+    }
+
+    private function classFromFile(string $text, string $path): ?string
+    {
+        if (preg_match('/\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/', $text, $class)
+            && preg_match('/\bnamespace\s+([A-Za-z_\\\\][A-Za-z0-9_\\\\]*)\s*;/', $text, $namespace)) {
+            return $namespace[1] . '\\' . $class[1];
+        }
+        unset($path);
+
+        return null;
+    }
+
+    /**
+     * Rules derived from the model columns and types.
+     *
+     * @param array<string, mixed> $model
+     * @return array<string, list<string>>
+     */
+    private function rulesFor(array $model, bool $isUpdate): array
+    {
+        $columns = is_array($model['columns'] ?? null) ? $model['columns'] : [];
+        $types = is_array($model['columnTypes'] ?? null) ? $model['columnTypes'] : [];
+        $casts = is_array($model['casts'] ?? null) ? $model['casts'] : [];
+        $enumCasts = is_array($model['enumCasts'] ?? null) ? $model['enumCasts'] : [];
+        $fillable = is_array($model['fillable'] ?? null) ? $model['fillable'] : [];
+        $tables = $this->symbols->tables();
+        $rules = [];
+        foreach ($columns as $column) {
+            $column = (string) $column;
+            if (in_array($column, self::SKIP_COLUMNS, true)) {
+                continue;
+            }
+            if ($fillable !== [] && !in_array($column, $fillable, true)) {
+                continue;
+            }
+            $type = strtolower((string) ($types[$column] ?? ''));
+            $base = (string) preg_replace('/\(.*/', '', $type);
+            $cast = strtolower((string) ($casts[$column] ?? ''));
+
+            if (isset($enumCasts[$column]) && is_string($enumCasts[$column]) && $enumCasts[$column] !== '') {
+                $values = [];
+                $enum = $this->symbols->enums()[ltrim($enumCasts[$column], '\\')] ?? null;
+                if ($enum === null) {
+                    foreach ($this->symbols->enums() as $fqcn => $entry) {
+                        if (Symbols::short((string) $fqcn) === Symbols::short($enumCasts[$column])) {
+                            $enum = $entry;
+                            break;
+                        }
+                    }
+                }
+                foreach ($enum['cases'] ?? [] as $case) {
+                    if (is_array($case) && isset($case['value'])) {
+                        $values[] = (string) $case['value'];
+                    }
+                }
+                $rules[$column] = $values === []
+                    ? ['required', 'string']
+                    : ['required', 'in:' . implode(',', $values)];
+                continue;
+            }
+
+            $rule = ['required'];
+            if (str_contains($column, 'email')) {
+                $rule[] = 'email';
+            } elseif (str_ends_with($column, '_url') || $column === 'url') {
+                $rule[] = 'url';
+            } elseif (str_contains($column, 'password')) {
+                $rule[] = 'string';
+                $rule[] = 'min:8';
+            } elseif (str_ends_with($column, '_id')) {
+                $rule[] = 'integer';
+                $stem = substr($column, 0, -3);
+                $tableGuess = $stem === '' ? '' : $stem . 's';
+                if ($tableGuess !== '' && ($tables === [] || in_array($tableGuess, $tables, true))) {
+                    $rule[] = 'exists:' . $tableGuess . ',id';
+                }
+            } elseif ($cast !== '' && str_contains($cast, 'datetime')) {
+                $rule[] = 'date';
+            } elseif ($cast !== '' && str_contains($cast, 'boolean')) {
+                $rule[] = 'boolean';
+            } else {
+                $rule[] = match ($base) {
+                    'int', 'integer', 'bigint', 'smallint', 'tinyint', 'mediumint' => 'integer',
+                    'decimal', 'float', 'double', 'real' => 'numeric',
+                    'bool', 'boolean' => 'boolean',
+                    'date', 'datetime', 'timestamp' => 'date',
+                    'json', 'jsonb' => 'array',
+                    default => 'string',
+                };
+                if (preg_match('/varchar\((\d+)\)/', $type, $length)) {
+                    $rule[] = 'max:' . $length[1];
+                }
+            }
+            if ($isUpdate) {
+                $required = array_search('required', $rule, true);
+                if ($required !== false) {
+                    $rule[$required] = 'sometimes';
+                } else {
+                    $rule[] = 'sometimes';
+                }
+            }
+            $rules[$column] = $rule;
+        }
+
+        return $rules;
+    }
+
+    /**
+     * @param array{0:int, 1:int} $position
+     */
+    private function positionAt(string $text, int $offset): array
+    {
+        $before = substr($text, 0, max(0, $offset));
+        $line = substr_count($before, "\n");
+        $last = strrpos($before, "\n");
+
+        return [$line, $last === false ? strlen($before) : strlen($before) - $last - 1];
+    }
+
+    private function matchingBrace(string $text, int $open): ?int
+    {
+        $depth = 0;
+        $length = strlen($text);
+        for ($i = $open; $i < $length; $i++) {
+            $ch = $text[$i];
+            if ($ch === '{') {
+                $depth++;
+            } elseif ($ch === '}') {
+                $depth--;
+                if ($depth === 0) {
+                    return $i;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Existing `$request->validate([...])` (or Validator::make) in the method.
+     *
+     * @param array{bodyStart:int, bodyEnd:int} $method
+     * @return array{inner:string, closeLine:int, indent:string}|null
+     */
+    private function validateBlock(string $text, array $method): ?array
+    {
+        $body = substr($text, $method['bodyStart'], $method['bodyEnd'] - $method['bodyStart']);
+        if (!preg_match('/\$request\s*->\s*validate\s*\(\s*\[/', $body, $match, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+        $open = $method['bodyStart'] + (int) $match[0][1] + strlen((string) $match[0][0]) - 1;
+        $close = $this->matchBracket($text, $open);
+        if ($close === null) {
+            return null;
+        }
+        $inner = substr($text, $open + 1, $close - $open - 1);
+        [$closeLine] = $this->positionAt($text, $close);
+        $indent = '';
+        $lines = preg_split('/\R/', $inner) ?: [];
+        foreach ($lines as $line) {
+            if (trim($line) !== '') {
+                $indent = (string) (preg_match('/^\s*/', $line, $m) ? $m[0] : '');
+                break;
+            }
+        }
+
+        return ['inner' => $inner, 'closeLine' => $closeLine, 'indent' => $indent];
+    }
+
+    private function matchBracket(string $text, int $open): ?int
+    {
+        $openChar = $text[$open] ?? '';
+        $closeChar = $openChar === '[' ? ']' : ($openChar === '(' ? ')' : ($openChar === '{' ? '}' : ''));
+        if ($closeChar === '') {
+            return null;
+        }
+        $depth = 0;
+        $length = strlen($text);
+        $quote = null;
+        for ($i = $open; $i < $length; $i++) {
+            $ch = $text[$i];
+            if ($quote !== null) {
+                if ($ch === '\\') {
+                    $i++;
+                } elseif ($ch === $quote) {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($ch === '\'' || $ch === '"') {
+                $quote = $ch;
+                continue;
+            }
+            if ($ch === $openChar) {
+                $depth++;
+            } elseif ($ch === $closeChar) {
+                $depth--;
+                if ($depth === 0) {
+                    return $i;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function existingKeys(string $inner): array
+    {
+        $keys = [];
+        foreach ($this->splitTopLevel($inner) as $entry) {
+            if (preg_match('/^\s*[\'"]([^\'"]+)[\'"]\s*=>/', $entry, $match)) {
+                $keys[] = $match[1];
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function splitTopLevel(string $value): array
+    {
+        $parts = [];
+        $current = '';
+        $depth = 0;
+        $quote = null;
+        $length = strlen($value);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $value[$i];
+            if ($quote !== null) {
+                $current .= $ch;
+                if ($ch === '\\' && $i + 1 < $length) {
+                    $current .= $value[++$i];
+                } elseif ($ch === $quote) {
+                    $quote = null;
+                }
+                continue;
+            }
+            if ($ch === '\'' || $ch === '"') {
+                $quote = $ch;
+            } elseif ($ch === '[' || $ch === '(' || $ch === '{') {
+                $depth++;
+            } elseif (($ch === ']' || $ch === ')' || $ch === '}') && $depth > 0) {
+                $depth--;
+            } elseif ($ch === ',' && $depth === 0) {
+                $parts[] = $current;
+                $current = '';
+                continue;
+            }
+            $current .= $ch;
+        }
+        if (trim($current) !== '') {
+            $parts[] = $current;
+        }
+
+        return $parts;
+    }
+
+    /**
+     * @param array<string, list<string>> $rules
+     */
+    private function renderRules(array $rules, string $indent): string
+    {
+        $lines = [];
+        foreach ($rules as $field => $list) {
+            $lines[] = $indent . "'" . $field . "' => [" . implode(', ', array_map(
+                static fn (string $rule): string => "'" . $rule . "'",
+                $list
+            )) . '],';
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param list<string> $lines
+     * @param array{openLine:int} $method
+     */
+    private function bodyIndent(array $lines, array $method): string
+    {
+        $methodLine = $lines[$method['openLine']] ?? '';
+        $base = (string) (preg_match('/^\s*/', $methodLine, $m) ? $m[0] : '');
+        for ($i = $method['openLine'] + 1; $i < count($lines); $i++) {
+            $line = $lines[$i];
+            if (trim($line) === '') {
+                continue;
+            }
+            $indent = (string) (preg_match('/^\s*/', $line, $m) ? $m[0] : '');
+
+            return strlen($indent) > strlen($base) ? $indent : $base . '    ';
+        }
+
+        return $base . '    ';
+    }
+}

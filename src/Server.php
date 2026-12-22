@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.6.0';
+    public const VERSION = '0.6.1';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -122,6 +122,7 @@ final class Server
     private ?Eloquent $eloquent = null;
     private ?Blade $blade = null;
     private ?References $references = null;
+    private ?Actions $actions = null;
     private int $proxyInternalId = 900000;
 
     public function __construct(?string $project = null, ?string $symbolsFile = null)
@@ -580,6 +581,7 @@ final class Server
         $this->eloquent = null;
         $this->blade = null;
         $this->references = null;
+        $this->actions = null;
     }
 
     private function references(): ?References
@@ -589,6 +591,22 @@ final class Server
         }
 
         return $this->references ??= new References($this->symbols, $this->project);
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function generatedActions(array $params): array
+    {
+        if ($this->symbols === null || !class_exists(Actions::class)) {
+            return [];
+        }
+        $uri = (string) ($params['textDocument']['uri'] ?? '');
+        $text = $this->documents[$uri] ?? '';
+        $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
+        $actions = $this->actions ??= new Actions($this->symbols, $this->project);
+
+        return $actions->codeActions($uri, $text, $path, $params);
     }
 
     private function laravelReferences(array $params): ?array
@@ -2478,7 +2496,7 @@ final class Server
             $fixes = $this->quickFixActions($uri, $text, $diagnostics);
         }
 
-        return array_merge($fixes, $this->docblockActions($params));
+        return array_merge($fixes, $this->docblockActions($params), $this->generatedActions($params));
     }
 
     /**
