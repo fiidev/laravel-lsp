@@ -11,6 +11,7 @@ use LaravelLsp\Symbols;
 
 $dir = sys_get_temp_dir() . '/laravel-lsp-actions-' . getmypid();
 @mkdir($dir . '/app/Http/Controllers', 0777, true);
+@mkdir($dir . '/tests', 0777, true);
 $controllerPath = $dir . '/app/Http/Controllers/UserController.php';
 $symbolsFile = $dir . '/symbols.json';
 
@@ -53,6 +54,10 @@ file_put_contents($symbolsFile, json_encode([
     'tables' => ['users', 'providers'],
     'controllers' => [
         'App\\Http\\Controllers\\UserController' => ['file' => $controllerPath, 'methods' => []],
+    ],
+    'endpoints' => [
+        ['uri' => 'invoices', 'methods' => ['POST'], 'action' => 'App\\Http\\Controllers\\UserController@store', 'file' => null, 'line' => null],
+        ['uri' => 'invoices/{invoice}', 'methods' => ['PUT'], 'action' => 'App\\Http\\Controllers\\UserController@update', 'file' => null, 'line' => null],
     ],
 ]));
 
@@ -132,6 +137,14 @@ $controllerText = implode("\n", array_map(static fn (array $e): string => (strin
 assert_contains('StoreUserRequest', $controllerText, 'parameter type replaced');
 assert_contains('use App\\Http\\Requests\\StoreUserRequest;', $controllerText, 'import added');
 
+// store(): feature test generation
+$test = $find($result, 'Create feature test for store()');
+assert_true($test !== null, 'store generates a feature test');
+$testText = (string) ($test['edit']['documentChanges'][1]['edits'][0]['newText'] ?? '');
+assert_contains('class UserStoreTest extends TestCase', $testText, 'test class content');
+assert_contains("\$this->postJson('/invoices'", $testText, 'test http call');
+assert_contains('assertSuccessful', $testText, 'test assertion');
+
 // update(): merge missing keys into the existing block
 $result = $actions->codeActions($uri, $store, $controllerPath, $params(17));
 $action = $find($result, 'missing validation');
@@ -142,6 +155,10 @@ $merged = (string) ($edit['newText'] ?? '');
 assert_true(!str_contains($merged, "'name' =>"), 'existing field not duplicated');
 assert_contains("'email' => 'sometimes|email'", $merged, 'missing field merged');
 assert_same(18, $edit['range']['start']['line'] ?? null, 'merge at closing bracket');
+
+$updateTest = $find($result, 'Create feature test for update()');
+$updateTestText = (string) ($updateTest['edit']['documentChanges'][1]['edits'][0]['newText'] ?? '');
+assert_contains("'name' => 'value'", $updateTestText, 'test payload from validation');
 
 $extractUpdate = $find($result, 'Extract validation to UpdateUserRequest');
 assert_true($extractUpdate !== null, 'update generates the FormRequest extraction');

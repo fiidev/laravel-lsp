@@ -56,6 +56,10 @@ final class Actions
         if ($extract !== null) {
             $actions[] = $extract;
         }
+        $test = $this->testGenerationAction($text, $method, $fqcn, $validate);
+        if ($test !== null) {
+            $actions[] = $test;
+        }
         if ($validate === null) {
             $indent = $this->bodyIndent($lines, $method);
             $entries = $this->renderRules($rules, $indent . '    ');
@@ -204,6 +208,127 @@ final class Actions
             'edit' => ['documentChanges' => $documentChanges],
         ];
     }
+
+    /**
+     * Feature test for a controller method, driven by its route and validation.
+     *
+     * @param array{name:string, startLine:int, openLine:int, bodyStart:int, bodyEnd:int, signature:string} $method
+     * @param array{inner:string, closeLine:int, indent:string, open:int, close:int, statementStart:int, statementEnd:int}|null $validate
+     * @return array<string, mixed>|null
+     */
+    private function testGenerationAction(string $text, array $method, string $fqcn, ?array $validate): ?array
+    {
+        if ($this->project === null || !is_dir($this->project . '/tests')) {
+            return null;
+        }
+        $controllerClass = $this->classFromFile($text, '');
+        if ($controllerClass === null) {
+            return null;
+        }
+        $routes = $this->symbols->routesForAction($controllerClass, $method['name']);
+        if ($routes === []) {
+            return null;
+        }
+        $route = $routes[0];
+        if (!is_array($route)) {
+            return null;
+        }
+        $short = Symbols::short($fqcn);
+        $class = $short . ucfirst($method['name']) . 'Test';
+        $testPath = $this->project . '/tests/Feature/' . $class . '.php';
+        if (is_file($testPath)) {
+            return null;
+        }
+        $verbs = array_map('strtoupper', (array) ($route['methods'] ?? ['GET']));
+        $verb = $verbs[0] ?? 'GET';
+        $httpMethod = match ($verb) {
+            'POST' => 'postJson',
+            'PUT' => 'putJson',
+            'PATCH' => 'patchJson',
+            'DELETE' => 'deleteJson',
+            default => 'getJson',
+        };
+        $uriPath = '/' . ltrim((string) ($route['uri'] ?? ''), '/');
+        $uriPath = (string) preg_replace('/\{([^}?]+)\??\}/', '1', $uriPath);
+        $rules = $validate !== null ? $this->parseValidateRules($validate['inner']) : [];
+        $payloadLines = [];
+        foreach ($rules as $field => $list) {
+            $payloadLines[] = "            '" . $field . "' => " . $this->sampleValue($list) . ',';
+        }
+        $payload = $payloadLines === [] ? '' : ", [\n" . implode("\n", $payloadLines) . "\n        ]";
+
+        return $this->createFileAction(
+            'Create feature test for ' . $method['name'] . '()',
+            'refactor',
+            $testPath,
+            $this->renderFeatureTest($class, $httpMethod, $uriPath, (string) $verb, $payload, $short)
+        );
+    }
+
+    /**
+     * @param list<string> $rules
+     */
+    private function sampleValue(array $rules): string
+    {
+        foreach ($rules as $rule) {
+            $rule = (string) $rule;
+            $name = strtolower((string) preg_split('/:/', $rule)[0]);
+            if ($name === 'email') {
+                return "'user@example.com'";
+            }
+            if (in_array($name, ['integer', 'numeric'], true)) {
+                return '1';
+            }
+            if ($name === 'boolean') {
+                return 'true';
+            }
+            if ($name === 'date') {
+                return "'2026-01-01'";
+            }
+            if ($name === 'array') {
+                return '[]';
+            }
+            if ($name === 'in') {
+                $values = explode(',', substr($rule, 3));
+                $first = trim($values[0] ?? '');
+
+                return $first !== '' ? "'" . $first . "'" : "'value'";
+            }
+            if ($name === 'exists') {
+                return '1';
+            }
+        }
+
+        return "'value'";
+    }
+
+    private function renderFeatureTest(string $class, string $httpMethod, string $path, string $verb, string $payload, string $model): string
+    {
+        $comment = $verb === 'GET' ? 'index' : strtolower($verb);
+
+        return <<<PHP
+<?php
+
+namespace Tests\\Feature;
+
+use Illuminate\\Foundation\\Testing\\RefreshDatabase;
+use Tests\\TestCase;
+
+class {$class} extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_{$comment}_works(): void
+    {
+        \$response = \$this->{$httpMethod}('{$path}'{$payload});
+
+        \$response->assertSuccessful();
+    }
+}
+
+PHP;
+    }
+
 
     /**
      * @param array<string, list<string>> $rules
