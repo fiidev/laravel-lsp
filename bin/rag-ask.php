@@ -3,67 +3,215 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../src/ContextPack.php';
+require __DIR__ . '/../src/Symbols.php';
 
 use LaravelLsp\ContextPack;
+use LaravelLsp\Symbols;
 
 /**
- * Ask the local model with RAG context from the installed sources.
+ * Ask the local model with RAG context, validate the answer and retry once
+ * with the validator's findings.
  *
- * Usage: php bin/rag-ask.php <project> "<question>"
+ * Usage:
+ *   php bin/rag-ask.php <project> "<question>" [--file=path] [--line=N]
+ *
+ * Env: RAG_LIMIT, RAG_MAX_TOKENS, RAG_RETRY (default 1), LARAVEL_LSP_MODEL_URL.
  */
 $project = rtrim(realpath($argv[1] ?? getcwd()) ?: (string) ($argv[1] ?? getcwd()), '/');
-$question = implode(' ', array_slice($argv, 2));
+$rest = array_slice($argv, 2);
+$file = null;
+$line = null;
+$questionParts = [];
+foreach ($rest as $arg) {
+    if (str_starts_with($arg, '--file=')) {
+        $file = substr($arg, 7);
+    } elseif (str_starts_with($arg, '--line=')) {
+        $line = (int) substr($arg, 7);
+    } else {
+        $questionParts[] = $arg;
+    }
+}
+$question = implode(' ', $questionParts);
 if ($question === '') {
-    fwrite(STDERR, "usage: php bin/rag-ask.php <project> \"<question>\"\n");
+    fwrite(STDERR, "usage: php bin/rag-ask.php <project> \"<question>\" [--file=path] [--line=N]\n");
     exit(1);
 }
+
+$cacheHome = getenv('XDG_CACHE_HOME') ?: (getenv('HOME') . '/.cache');
+$symbolsFile = rtrim((string) $cacheHome, '/') . '/laravel-lsp/' . md5($project) . '.json';
+$symbols = is_file($symbolsFile) ? new Symbols($symbolsFile) : null;
 
 $pack = new ContextPack($project);
-$context = $pack->pack($question, (int) (getenv('RAG_LIMIT') ?: 6));
+$contextParts = [];
+$packed = $pack->pack($question, (int) (getenv('RAG_LIMIT') ?: 6));
+if ($packed !== '') {
+    $contextParts[] = $packed;
+}
 
-$url = getenv('LARAVEL_LSP_MODEL_URL') ?: 'http://127.0.0.1:8080';
+// The open file around the caret.
+if ($file !== null && is_file($file)) {
+    $source = (string) file_get_contents($file);
+    $lines = preg_split('/\R/', $source) ?: [];
+    $from = $line !== null ? max(0, $line - 40) : 0;
+    $slice = array_slice($lines, $from, 120);
+    $contextParts[] = 'Current file ' . $file . ($line !== null ? " (around line {$line})" : '') . ":\n```php\n" . implode("\n", $slice) . "\n```";
+}
+
+// Exact schema of every model named in the question or the open file.
+if ($symbols !== null) {
+    $haystack = $question . ' ' . ($file !== null && is_file($file) ? (string) file_get_contents($file) : '');
+    $schemas = [];
+    foreach ($symbols->models() as $fqcn => $model) {
+        $short = Symbols::short((string) $fqcn);
+        if (!preg_match('/\b' . preg_quote($short, '/') . '\b/', $haystack)) {
+            continue;
+        }
+        $columns = implode(', ', $model['columns'] ?? []);
+        $casts = [];
+        foreach ((array) ($model['casts'] ?? []) as $column => $cast) {
+            $casts[] = $column . ':' . $cast;
+        }
+        foreach ((array) ($model['enumCasts'] ?? []) as $column => $enum) {
+            $casts[] = $column . ':' . (string) ($enum['class'] ?? $enum);
+        }
+        $relations = implode(', ', array_keys((array) ($model['relations'] ?? [])));
+        $schemas[] = "- {$fqcn} (table {$model['table']}): columns [" . $columns . ']'
+            . ($casts !== [] ? ' casts [' . implode(', ', $casts) . ']' : '')
+            . ($relations !== '' ? ' relations [' . $relations . ']' : '');
+        $schemas = array_slice($schemas, 0, 6);
+    }
+    if ($schemas !== []) {
+        $contextParts[] = "Models in scope (authoritative, from the running app):\n" . implode("\n", $schemas);
+    }
+}
+$context = implode("\n\n", $contextParts);
+
 $system = 'You are a Laravel and PHP expert. Prefer the provided project context over your memory. '
+    . 'Use only columns, methods and classes that exist in the context when it lists them. '
     . 'If the context does not contain the answer, say so instead of inventing APIs. '
     . 'Answer concisely with working PHP code.';
-$user = ($context !== '' ? "Context from the installed sources:\n\n{$context}\n\n" : '')
-    . 'Question: ' . $question;
 
-$payload = [
-    'model' => 'local',
-    'messages' => [
-        ['role' => 'system', 'content' => $system],
-        ['role' => 'user', 'content' => $user],
-    ],
-    'max_tokens' => (int) (getenv('RAG_MAX_TOKENS') ?: 220),
-    'temperature' => 0.2,
-];
-$ch = curl_init(rtrim($url, '/') . '/v1/chat/completions');
-if ($ch === false) {
-    fwrite(STDERR, "could not init curl\n");
+/**
+ * @return array{content: string, seconds: float, tokens: int}|null
+ */
+$ask = function (string $user) use ($system): ?array {
+    $url = getenv('LARAVEL_LSP_MODEL_URL') ?: 'http://127.0.0.1:8080';
+    $payload = [
+        'model' => 'local',
+        'messages' => [
+            ['role' => 'system', 'content' => $system],
+            ['role' => 'user', 'content' => $user],
+        ],
+        'max_tokens' => (int) (getenv('RAG_MAX_TOKENS') ?: 220),
+        'temperature' => 0.2,
+    ];
+    $ch = curl_init(rtrim($url, '/') . '/v1/chat/completions');
+    if ($ch === false) {
+        return null;
+    }
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 180,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS => json_encode($payload),
+    ]);
+    $started = microtime(true);
+    $response = curl_exec($ch);
+    curl_close($ch);
+    $decoded = is_string($response) ? json_decode($response, true) : null;
+    $content = $decoded['choices'][0]['message']['content'] ?? null;
+    if (!is_string($content)) {
+        return null;
+    }
+
+    return [
+        'content' => $content,
+        'seconds' => round(microtime(true) - $started, 1),
+        'tokens' => (int) ($decoded['usage']['completion_tokens'] ?? 0),
+    ];
+};
+
+/**
+ * Syntax and symbol checks for every PHP fence in the answer.
+ *
+ * @return list<string>
+ */
+$validate = function (string $answer) use ($symbols): array {
+    $problems = [];
+    if (!preg_match_all('/```(?:php)?\n(.*?)```/s', $answer, $fences)) {
+        return $problems;
+    }
+    foreach ($fences[1] as $index => $code) {
+        $code = trim($code);
+        if ($code === '' || !str_contains($code, '<?php') && !str_contains($code, 'function ') && !str_contains($code, '::')) {
+            continue;
+        }
+        $wrapped = str_contains($code, '<?php') ? $code : "<?php\n" . $code;
+        try {
+            token_get_all($wrapped, TOKEN_PARSE);
+        } catch (\Throwable $error) {
+            $problems[] = 'fence ' . ($index + 1) . ' has a PHP syntax error: ' . $error->getMessage();
+            continue;
+        }
+        if ($symbols === null) {
+            continue;
+        }
+        if (preg_match_all('/([A-Z][A-Za-z0-9_\\\\]*)::([a-z][A-Za-z0-9_]*)\s*\(/', $code, $calls, PREG_SET_ORDER)) {
+            foreach ($calls as $call) {
+                [$full, $class, $method] = $call;
+                if (in_array($method, ['class', 'cases', 'from', 'tryFrom'], true)) {
+                    continue;
+                }
+                $methods = $symbols->methodsFor($class);
+                if ($methods === []) {
+                    continue;
+                }
+                $found = false;
+                foreach ($methods as $entry) {
+                    if (($entry['name'] ?? '') === $method) {
+                        $found = true;
+                        break;
+                    }
+                }
+                if (!$found) {
+                    $problems[] = "fence " . ($index + 1) . " calls undefined {$class}::{$method}()";
+                }
+            }
+        }
+    }
+
+    return array_values(array_unique($problems));
+};
+
+$user = ($context !== '' ? "Context from this machine:\n\n{$context}\n\n" : '') . 'Question: ' . $question;
+$answer = $ask($user);
+if ($answer === null) {
+    fwrite(STDERR, "model request failed\n");
     exit(1);
 }
-curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT => 180,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-    CURLOPT_POSTFIELDS => json_encode($payload),
-]);
-$started = microtime(true);
-$response = curl_exec($ch);
-$error = curl_error($ch);
-curl_close($ch);
-if (!is_string($response)) {
-    fwrite(STDERR, "model request failed: {$error}\n");
-    exit(1);
+$attempts = 1;
+$retryEnv = getenv('RAG_RETRY');
+$retries = $retryEnv === false ? 1 : (int) $retryEnv;
+$problems = $validate($answer['content']);
+while ($problems !== [] && $attempts <= $retries) {
+    $attempts++;
+    fwrite(STDERR, "validation found " . count($problems) . " problem(s), retrying:\n  - " . implode("\n  - ", $problems) . "\n");
+    $retryPrompt = $user . "\n\nYour previous answer had these problems:\n- " . implode("\n- ", $problems)
+        . "\n\nFix them and answer again with complete code.";
+    $retry = $ask($retryPrompt);
+    if ($retry === null) {
+        break;
+    }
+    $answer = $retry;
+    $problems = $validate($answer['content']);
 }
-$decoded = json_decode($response, true);
-$content = $decoded['choices'][0]['message']['content'] ?? null;
-if (!is_string($content)) {
-    fwrite(STDERR, "unexpected model response: " . substr($response, 0, 300) . "\n");
-    exit(1);
-}
-$seconds = round(microtime(true) - $started, 1);
-$tokens = (int) ($decoded['usage']['completion_tokens'] ?? 0);
-fwrite(STDERR, sprintf("context: %d chars, %d tokens out, %.1fs\n", strlen($context), $tokens, $seconds));
-echo $content, "\n";
+fwrite(STDERR, sprintf(
+    "context: %d chars, %d tokens out, %.1fs, attempts: %d, validation: %s\n",
+    strlen($context),
+    $answer['tokens'],
+    $answer['seconds'],
+    $attempts,
+    $problems === [] ? 'clean' : count($problems) . ' remaining issue(s)'
+));
+echo $answer['content'], "\n";
