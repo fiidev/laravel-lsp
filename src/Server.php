@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.7';
+    public const VERSION = '0.8.8';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -726,7 +726,7 @@ final class Server
 
         $newest = filemtime($project . '/composer.lock') ?: 0;
         $newest = max($newest, (int) filemtime($runner));
-        foreach (['app/Models', 'routes', 'config', 'resources/views'] as $dir) {
+        foreach (['app', 'database', 'routes', 'config', 'resources/views', 'lang', 'resources/lang'] as $dir) {
             $path = $project . '/' . $dir;
             if (!is_dir($path)) {
                 continue;
