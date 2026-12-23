@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.16';
+    public const VERSION = '0.8.17';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',

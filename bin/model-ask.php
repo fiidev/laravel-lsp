@@ -71,9 +71,12 @@ $pack = new ContextPack($project);
 $context = $pack->pack($request . ' ' . $table, 4);
 
 /* 3. Local model adds the requested logic to the exact generated file. */
-$system = 'You are a Laravel 13 and PHP expert. You are given a model generated from the real database schema. '
-    . 'Modify it as requested, keep every existing member and the exact columns, use Laravel 13 idioms '
-    . '(casts() method, typed scopes, attributes), and return the complete file. Never invent columns.';
+$system = 'You are a Laravel 13 and PHP expert. The given model was generated from the real database schema and is already in Laravel 13 style. '
+    . 'Keep its style (#[Guarded] attribute, casts() method, $table) and every column. '
+    . 'Add the requested logic with typed signatures (Builder $query): Builder and '
+    . 'import Illuminate\\Database\\Eloquent\\Builder; when used. '
+    . 'Never add #[Hidden] or other attributes the user did not ask for. Never invent columns. '
+    . 'Return the complete file.';
 $user = "Model generated from the database:\n```php\n{$modelCode}\n```\n"
     . ($context !== '' ? "\nContext from this machine:\n{$context}\n" : '')
     . "\nRequest: {$request}\nReturn the complete model file.";
