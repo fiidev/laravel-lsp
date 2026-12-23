@@ -407,6 +407,50 @@ final class ContextPack
     }
 
     /**
+     * Query plus the neighbouring chunks of each hit, so the model sees the
+     * whole method/class instead of a 80-line window cut in the middle.
+     *
+     * @return list<array{path:string, line:int, snippet:string}>
+     */
+    public function queryExpanded(string $query, int $limit = 8, int $radius = 1): array
+    {
+        $rows = $this->query($query, $limit);
+        if ($rows === [] || $radius <= 0) {
+            return $rows;
+        }
+        $db = $this->db();
+        $span = self::CHUNK_LINES * $radius;
+        $neighbor = $db->prepare('SELECT path, start_line, content FROM chunks WHERE path = ? AND start_line BETWEEN ? AND ? ORDER BY start_line');
+        $out = [];
+        $seen = [];
+        foreach ($rows as $row) {
+            $seen[$row['path'] . ':' . $row['line']] = true;
+            $out[] = $row;
+        }
+        foreach ($rows as $row) {
+            try {
+                $neighbor->execute([$row['path'], max(1, $row['line'] - $span), $row['line'] + $span]);
+            } catch (\Throwable) {
+                continue;
+            }
+            foreach ($neighbor->fetchAll(PDO::FETCH_ASSOC) as $entry) {
+                $nkey = (string) $entry['path'] . ':' . (int) $entry['start_line'];
+                if (isset($seen[$nkey])) {
+                    continue;
+                }
+                $seen[$nkey] = true;
+                $out[] = [
+                    'path' => (string) $entry['path'],
+                    'line' => (int) $entry['start_line'],
+                    'snippet' => substr((string) $entry['content'], 0, 500),
+                ];
+            }
+        }
+
+        return array_slice($out, 0, max(count($rows), $limit * (2 * $radius + 1)));
+    }
+
+    /**
      * Markdown context block for a prompt: installed versions plus retrieved
      * snippets.
      */
@@ -417,7 +461,7 @@ final class ContextPack
         if ($summary !== '') {
             $out[] = 'Project stack: ' . $summary;
         }
-        $rows = $this->query($query, $limit);
+        $rows = $this->queryExpanded($query, $limit, 1);
         if ($rows !== []) {
             $out[] = 'Relevant code from this machine (prefer it over memory):';
             foreach ($rows as $row) {
