@@ -90,12 +90,12 @@ $system = 'You are a Laravel and PHP expert. Prefer the provided project context
     . 'Use only columns, methods and classes that exist in the context when it lists them. '
     . 'If the context does not contain the answer, say so instead of inventing APIs. '
     . 'Answer concisely with working PHP code. '
-    . 'When changing an existing file, return only the changed method or snippet, not the whole file. '
+    . 'When the answer is a model or class, return the complete file (the whole class with every existing member preserved), never a lone method. '
     . 'Target Laravel 13 idioms: use the protected function casts(): array method instead of the $casts property, '
     . 'typed scope signatures (Builder $query, string $role): Builder with @param docblocks, '
     . 'attribute-based model configuration (#[Fillable], #[Guarded], #[Hidden]) when the file already uses it, '
     . 'constructor promotion and readonly where natural, and strict_types declarations. '
-    . 'Example of an acceptable edit answer: "```php\npublic function scopeActive(Builder $query): Builder\n{\n    return $query->where(\'active\', true);\n}\n```".';
+    . 'Example of an acceptable answer: "```php\n<?php\n\nnamespace App\\Models;\n\nclass Note extends Model\n{\n    // every existing member...\n\n    public function scopeActive(Builder $query): Builder\n    {\n        return $query->where(\'active\', true);\n    }\n}\n```".';
 
 /**
  * @return array{content: string, seconds: float, tokens: int}|null
@@ -108,7 +108,7 @@ $ask = function (string $user) use ($system): ?array {
             ['role' => 'system', 'content' => $system],
             ['role' => 'user', 'content' => $user],
         ],
-        'max_tokens' => (int) (getenv('RAG_MAX_TOKENS') ?: 220),
+        'max_tokens' => (int) (getenv('RAG_MAX_TOKENS') ?: 512),
         'temperature' => 0.2,
     ];
     $ch = curl_init(rtrim($url, '/') . '/v1/chat/completions');
@@ -192,6 +192,47 @@ $validate = function (string $answer) use ($symbols, $file): array {
                 }
             }
         }
+        // Class names used in the file must be imported or declared locally.
+        $builtin = array_fill_keys(['DateTime', 'DateTimeImmutable', 'DateTimeInterface', 'DateTimeZone', 'Closure', 'Generator', 'ArrayAccess', 'Countable', 'IteratorAggregate', 'JsonSerializable', 'Throwable', 'Exception', 'InvalidArgumentException', 'RuntimeException', 'LogicException', 'stdClass', 'self', 'static', 'parent'], true);
+        $imported = [];
+        if (preg_match_all('/^use\s+([^;]+);/m', $code, $imports)) {
+            foreach ($imports[1] as $import) {
+                $import = trim($import);
+                if (preg_match('/^(.+?)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/i', $import, $alias)) {
+                    $imported[strtolower($alias[2])] = true;
+                    continue;
+                }
+                $slash = strrpos($import, '\\');
+                $imported[strtolower($slash === false ? $import : substr($import, $slash + 1))] = true;
+            }
+        }
+        $declared = [];
+        if (preg_match_all('/\b(?:class|interface|trait|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/', $code, $decl)) {
+            foreach ($decl[1] as $name) {
+                $declared[strtolower($name)] = true;
+            }
+        }
+        $used = [];
+        foreach ([
+            '/\b([A-Z][A-Za-z0-9_]*)\s+\$[A-Za-z_]/',
+            '/\)\s*:\s*\??([A-Z][A-Za-z0-9_]*)/',
+            '/\bextends\s+([A-Z][A-Za-z0-9_]*)/',
+            '/\bnew\s+([A-Z][A-Za-z0-9_]*)/',
+            '/\b([A-Z][A-Za-z0-9_]*)::/',
+        ] as $pattern) {
+            if (preg_match_all($pattern, $code, $usedMatches)) {
+                foreach ($usedMatches[1] as $name) {
+                    $used[$name] = true;
+                }
+            }
+        }
+        foreach (array_keys($used) as $name) {
+            $lower = strtolower($name);
+            if (isset($builtin[$name]) || isset($imported[$lower]) || isset($declared[$lower])) {
+                continue;
+            }
+            $problems[] = 'fence ' . ($index + 1) . " uses class {$name} which is not imported (add a use statement)";
+        }
         if (preg_match_all('/([A-Z][A-Za-z0-9_\\\\]*)::([a-z][A-Za-z0-9_]*)\s*\(/', $code, $calls, PREG_SET_ORDER)) {
             foreach ($calls as $call) {
                 [$full, $class, $method] = $call;
@@ -233,7 +274,7 @@ while ($problems !== [] && $attempts <= $retries) {
     $attempts++;
     fwrite(STDERR, "validation found " . count($problems) . " problem(s), retrying:\n  - " . implode("\n  - ", $problems) . "\n");
     $retryPrompt = $user . "\n\nYour previous answer had these problems:\n- " . implode("\n- ", $problems)
-        . "\n\nFix them. Return only the changed method or snippet, never the whole file. "
+        . "\n\nFix them. Return the complete corrected file. "
         . "If a requested column, method or class does not exist, say so plainly and do not invent it.";
     $forbiddenColumns = [];
     $forbiddenMethods = [];
