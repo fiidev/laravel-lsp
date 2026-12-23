@@ -6,7 +6,7 @@ namespace LaravelLsp;
 
 final class Server
 {
-    public const VERSION = '0.8.17';
+    public const VERSION = '0.8.18';
     private const MAX_ITEMS = 200;
     private const COLUMN_METHODS = [
         'where', 'whereIn', 'whereNotIn', 'orWhere', 'orderBy', 'pluck', 'select',
@@ -444,6 +444,7 @@ final class Server
         }
         $options = $arguments[0] ?? [];
         $write = is_array($options) && !empty($options['write']);
+        $merge = is_array($options) && !empty($options['merge']);
         $cacheHome = getenv('XDG_CACHE_HOME') ?: (getenv('HOME') . '/.cache');
         $outDir = rtrim((string) $cacheHome, '/') . '/laravel-lsp/modeler-out';
         if (is_dir($outDir)) {
@@ -452,7 +453,7 @@ final class Server
         @mkdir($outDir, 0777, true);
         $cmd = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script) . ' '
             . escapeshellarg($this->project) . ' -o ' . escapeshellarg($outDir)
-            . ($write ? ' -w' : '') . ' 2>&1';
+            . ($write ? ' -w' : '') . ($merge ? ' -m' : '') . ' 2>&1';
         $output = [];
         $code = 0;
         exec('timeout 120 ' . $cmd, $output, $code);
@@ -469,7 +470,7 @@ final class Server
                 'params' => ['uri' => 'file://' . $file, 'external' => false, 'takeFocus' => false],
             ]);
         }
-        $this->respond($out, $id, ['success' => $code === 0, 'file' => $file, 'written' => $write]);
+        $this->respond($out, $id, ['success' => $code === 0, 'file' => $file, 'written' => $write, 'merged' => $merge]);
     }
 
     private function dbModelerScript(): ?string
@@ -2993,6 +2994,15 @@ final class Server
                     'title' => 'db-modeler write',
                     'command' => 'laravel.dbModeler',
                     'arguments' => [['write' => true]],
+                ],
+            ];
+            $actions[] = [
+                'title' => 'DB: merge Eloquent models into app/Models',
+                'kind' => 'quickfix',
+                'command' => [
+                    'title' => 'db-modeler merge',
+                    'command' => 'laravel.dbModeler',
+                    'arguments' => [['write' => true, 'merge' => true]],
                 ],
             ];
         }
